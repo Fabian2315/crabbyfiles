@@ -383,6 +383,7 @@ mod tests {
         // Move focused window away; focus stays (window leaves).
         assert!(m.move_window(103, Some(2)));
         assert_eq!(m.windows_on(1).len(), 0);
+        assert_ne!(m.focused(), Some(103));
         // Sticky shows everywhere.
         assert!(m.move_window(103, None));
         assert_eq!(m.windows_on(0).len(), 3);

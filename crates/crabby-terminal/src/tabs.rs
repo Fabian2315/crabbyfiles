@@ -33,16 +33,12 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
         let mut chars = 0usize;
         let mut pending_space = false;
         let mut truncated = false;
-        for ch in s.chars() {
-            let drop = ch.is_control()
-                || matches!(ch,
-                    '\u{061c}'                 // arabic letter mark
-                    | '\u{180e}'               // mongolian vowel separator
-                    | '\u{200b}'..='\u{200f}' // zero-width + directional marks
-                    | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
-                    | '\u{2060}'               // word joiner
-                    | '\u{2066}'..='\u{2069}' // bidi isolates
-                    | '\u{feff}'); // BOM / zero-width no-break space
+        // Bounded examined input (proof14 late audit).
+        for ch in s.chars().take(4096) {
+            // Shared spoof-format set: the narrow copy kept
+            // tag/deprecated format controls and stripped
+            // legitimate ZWJ/ZWNJ from titles.
+            let drop = ch.is_control() || crate::proof3::is_spoof_format(ch);
             if drop {
                 continue;
             }

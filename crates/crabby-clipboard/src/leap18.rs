@@ -286,6 +286,9 @@ pub enum PatchFindingKind {
     ExecutableModeChange,
     /// More files than the listing cap; totals still exact.
     FileListTruncated,
+    /// Input lines past the scan cap were not parsed;
+    /// totals/findings are partial, never clean.
+    TruncatedScan,
 }
 
 impl PatchFindingKind {
@@ -300,6 +303,7 @@ impl PatchFindingKind {
             PatchFindingKind::NoNewlineMarker => "no-newline-at-eof marker",
             PatchFindingKind::ExecutableModeChange => "executable mode change",
             PatchFindingKind::FileListTruncated => "file list truncated",
+            PatchFindingKind::TruncatedScan => "patch scan truncated at line cap",
         }
     }
 }
@@ -595,7 +599,25 @@ fn patch_report_unchecked(text: &str) -> PatchReport {
         }
     };
 
-    for line in text.lines().take(MAX_LEAP18_LINES) {
+    for (line_no, line) in text.lines().enumerate() {
+        if line_no >= MAX_LEAP18_LINES {
+            // Past the parse cap: flag partial, and still
+            // sniff file headers for traversal/absolute
+            // paths so a hostile tail cannot hide.
+            push_finding(&mut findings, PatchFindingKind::TruncatedScan);
+            if line.starts_with("diff --git ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ ")
+            {
+                if line.split('/').any(|part| part == "..") {
+                    push_finding(&mut findings, PatchFindingKind::TraversalPath);
+                }
+                if line.contains(" /") && !line.contains(" /dev/null") {
+                    push_finding(&mut findings, PatchFindingKind::AbsolutePath);
+                }
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             close_hunk(&mut hunk_expect, &mut hunk_seen, &mut findings);
             close_file(&mut cur, &mut files, &mut findings);
@@ -1252,13 +1274,28 @@ fn http_report_unchecked(text: &str) -> Result<HttpReport, String> {
                 set_cookie_count = set_cookie_count.saturating_add(1);
                 // Attribute presence only; the cookie name
                 // and value are never stored.
-                let lower = value.to_ascii_lowercase();
+                // Parse attributes properly: `;Secure`
+                // without a space counts, and a cookie
+                // *value* containing "secure" does not
+                // (proof19).
+                let mut flags = (false, false, false);
+                for attr in value.split(';').skip(1) {
+                    let name = attr
+                        .trim()
+                        .split('=')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    match name.as_str() {
+                        "secure" => flags.0 = true,
+                        "httponly" => flags.1 = true,
+                        "samesite" => flags.2 = true,
+                        _ => {}
+                    }
+                }
                 if cookie_flags.len() < 64 {
-                    cookie_flags.push((
-                        lower.contains("; secure"),
-                        lower.contains("httponly"),
-                        lower.contains("samesite"),
-                    ));
+                    cookie_flags.push(flags);
                 }
             }
             "access-control-allow-origin" => {
@@ -1799,6 +1836,7 @@ impl<'a> JsonWalker<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut out_chars = 0usize;
         let mut chars = 0usize;
         let mut truncated = false;
         loop {
@@ -1857,24 +1895,34 @@ impl<'a> JsonWalker<'a> {
                         _ => return Err(self.err("invalid escape")),
                     };
                     chars = chars.saturating_add(1);
-                    if out.chars().count() < 256 {
+                    if out_chars < 256 {
                         out.push(decoded);
+                        out_chars += 1;
                     } else {
                         truncated = true;
                     }
                 }
                 0x00..=0x1F => return Err(self.err("control character in string")),
                 _ => {
-                    // Decode one UTF-8 char from the
-                    // original text; input is a &str so
-                    // boundaries are valid by construction.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // Decode one UTF-8 char from a bounded
+                    // slice; validating the whole remaining
+                    // suffix per char was quadratic
+                    // (proof19).
+                    let width = match byte {
+                        0x00..=0x7F => 1,
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        _ => 4,
+                    };
+                    let end = (self.pos + width).min(self.bytes.len());
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..end])
                         .map_err(|_| self.err("invalid utf-8"))?;
                     let c = rest.chars().next().ok_or_else(|| self.err("eof"))?;
                     self.pos += c.len_utf8();
                     chars = chars.saturating_add(1);
-                    if out.chars().count() < 256 {
+                    if out_chars < 256 {
                         out.push(c);
+                        out_chars += 1;
                     } else {
                         truncated = true;
                     }

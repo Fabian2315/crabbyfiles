@@ -37,7 +37,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "compat {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("compat {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -66,7 +69,9 @@ fn valid_app_id(text: &str) -> Result<(), String> {
 
 /// Parse `major.minor.patch` (minor/patch optional).
 pub fn parse_version(text: &str) -> Result<(u64, u64, u64), String> {
-    let parts: Vec<&str> = text.trim().split('.').collect();
+    // Canonical dotted numerics only: no trim, sign or leading
+    // zeros, matching the spec numerics around it (proof107).
+    let parts: Vec<&str> = text.split('.').collect();
     if parts.is_empty() || parts.len() > 3 {
         return Err(format!(
             "compat version {text:?} wants major[.minor[.patch]]"
@@ -74,9 +79,8 @@ pub fn parse_version(text: &str) -> Result<(u64, u64, u64), String> {
     }
     let mut numbers = [0u64; 3];
     for (i, part) in parts.iter().enumerate() {
-        numbers[i] = part
-            .parse()
-            .map_err(|_| format!("compat version {text:?} has a bad number"))?;
+        numbers[i] = crate::parse_canonical_u64(part)
+            .ok_or_else(|| format!("compat version {text:?} has a bad number"))?;
         if numbers[i] > 9999 {
             return Err(format!(
                 "compat version {text:?} is out of bounds; refusing"
@@ -137,10 +141,8 @@ impl DeviceProfile {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("compat device spec {spec:?} has a bad {what}"))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("compat device spec {spec:?} has a bad {what}"))
         };
         let device = DeviceProfile {
             os: parts[0].trim().to_string(),
@@ -259,10 +261,8 @@ impl AppRequirements {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("compat requirements spec {spec:?} has a bad {what}"))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("compat requirements spec {spec:?} has a bad {what}"))
         };
         let requirements = AppRequirements {
             app_id: parts[0].trim().to_string(),
@@ -633,27 +633,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of compat file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in compat file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in compat file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "compat file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 
 pub fn compat_path(home: &Path) -> PathBuf {

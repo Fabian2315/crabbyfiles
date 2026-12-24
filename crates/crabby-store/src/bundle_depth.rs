@@ -27,7 +27,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -41,9 +44,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -52,26 +54,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 
 pub const STATES: [&str; 6] = [
@@ -165,20 +148,20 @@ impl BundleDepthEntry {
                 "bundle depth spec {spec:?} wants id|title|currency|paid-cents|owned|total|state|pending|pending-cents"
             ));
         }
-        let owned_items = if parts[4].trim() == "-" || parts[4].trim().is_empty() {
+        let owned_items = if parts[4] == "-" {
             Vec::new()
         } else {
-            parts[4].split(',').map(|p| p.trim().to_string()).collect()
+            parts[4].split(',').map(str::to_string).collect()
         };
         let entry = BundleDepthEntry {
-            bundle_id: parts[0].trim().into(),
-            title: parts[1].trim().into(),
-            currency: parts[2].trim().into(),
+            bundle_id: parts[0].into(),
+            title: parts[1].into(),
+            currency: parts[2].into(),
             paid_cents: num(parts[3], "bundle depth paid cents")?,
             owned_items,
             total_items: num(parts[5], "bundle depth total items")?,
-            state: parts[6].trim().into(),
-            pending: parts[7].trim().into(),
+            state: parts[6].into(),
+            pending: parts[7].into(),
             pending_cents: num(parts[8], "bundle depth pending cents")?,
         };
         entry.validate()?;
@@ -296,11 +279,13 @@ impl BundleDepthBook {
         entries: &str,
     ) -> Result<BundleDepthBook, String> {
         let mut book = BundleDepthBook {
-            library: library.trim().into(),
+            library: library.into(),
             ..BundleDepthBook::default()
         };
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -319,7 +304,6 @@ impl BundleDepthBook {
     /// Illegal transitions refuse; nothing is charged,
     /// refunded or sent.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         let note = "Recorded model only: no checkout, refund or gift was executed.";
         if let Some(rest) = spec.strip_prefix("update:") {
             let parts: Vec<&str> = rest.split(':').collect();
@@ -330,8 +314,8 @@ impl BundleDepthBook {
             if price == 0 || price > MAX_PRICE_CENTS {
                 return Err("bundle update price out of range; refusing".into());
             }
-            valid_text(parts[1].trim(), "bundle update added app", 96)?;
-            let entry = self.entry_mut(parts[0].trim())?;
+            valid_text(parts[1], "bundle update added app", 96)?;
+            let entry = self.entry_mut(parts[0])?;
             if !matches!(entry.state.as_str(), "active" | "updated") {
                 return Err(format!(
                     "bundle {:?} is {}; an update can only start from active/updated, refusing",
@@ -341,7 +325,7 @@ impl BundleDepthBook {
             if entry
                 .owned_items
                 .iter()
-                .any(|o| o.eq_ignore_ascii_case(parts[1].trim()))
+                .any(|o| o.eq_ignore_ascii_case(parts[1]))
             {
                 return Err(format!(
                     "bundle {:?} already owns {:?}; refusing update",
@@ -349,20 +333,20 @@ impl BundleDepthBook {
                 ));
             }
             entry.state = "update-pending".into();
-            entry.pending = parts[1].trim().into();
+            entry.pending = parts[1].into();
             entry.pending_cents = price;
             let line = entry.line();
             self.validate()?;
             return Ok(vec![
                 format!(
                     "Update plan recorded: {line}; adding {:?} would cost {}.",
-                    parts[1].trim(),
+                    parts[1],
                     money(
                         price,
                         &self
                             .entries
                             .iter()
-                            .find(|e| e.bundle_id.eq_ignore_ascii_case(parts[0].trim()))
+                            .find(|e| e.bundle_id.eq_ignore_ascii_case(parts[0]))
                             .map(|e| e.currency.clone())
                             .unwrap_or_default()
                     )
@@ -371,7 +355,7 @@ impl BundleDepthBook {
             ]);
         }
         if let Some(id) = spec.strip_prefix("apply-update:") {
-            let entry = self.entry_mut(id.trim())?;
+            let entry = self.entry_mut(id)?;
             if entry.state != "update-pending" {
                 return Err(format!(
                     "bundle {:?} is {}; apply-update needs update-pending, refusing",
@@ -403,14 +387,14 @@ impl BundleDepthBook {
                 return Err("bundle refund wants refund:<id>:<app>:<cents>".into());
             }
             let cents = num(parts[2], "bundle refund cents")?;
-            let entry = self.entry_mut(parts[0].trim())?;
+            let entry = self.entry_mut(parts[0])?;
             if !matches!(entry.state.as_str(), "active" | "updated") {
                 return Err(format!(
                     "bundle {:?} is {}; a partial refund can only start from active/updated, refusing",
                     entry.bundle_id, entry.state
                 ));
             }
-            let app = parts[1].trim();
+            let app = parts[1];
             if !entry
                 .owned_items
                 .iter()
@@ -446,8 +430,8 @@ impl BundleDepthBook {
             let (id, recipient) = rest
                 .split_once(':')
                 .ok_or("bundle gift wants gift:<id>:<recipient>")?;
-            valid_text(recipient.trim(), "bundle gift recipient", 96)?;
-            let entry = self.entry_mut(id.trim())?;
+            valid_text(recipient, "bundle gift recipient", 96)?;
+            let entry = self.entry_mut(id)?;
             if entry.state != "active" {
                 return Err(format!(
                     "bundle {:?} is {}; only an active bundle can be gifted, refusing",
@@ -463,20 +447,17 @@ impl BundleDepthBook {
                 ));
             }
             entry.state = "gift-pending".into();
-            entry.pending = recipient.trim().into();
+            entry.pending = recipient.into();
             entry.pending_cents = 0;
             let line = entry.line();
             self.validate()?;
             return Ok(vec![
-                format!(
-                    "Gift plan recorded: {line}; recipient {:?}.",
-                    recipient.trim()
-                ),
+                format!("Gift plan recorded: {line}; recipient {:?}.", recipient),
                 note.into(),
             ]);
         }
         if let Some(id) = spec.strip_prefix("confirm-gift:") {
-            let entry = self.entry_mut(id.trim())?;
+            let entry = self.entry_mut(id)?;
             if entry.state != "gift-pending" {
                 return Err(format!(
                     "bundle {:?} is {}; confirm-gift needs gift-pending, refusing",

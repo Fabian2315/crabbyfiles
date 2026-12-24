@@ -54,22 +54,51 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub mod charset_mb;
+mod charset_mb_tables;
+pub mod imap_access;
+pub mod imap_rev2;
+pub mod imap_urlauth;
+pub use imap_access::{
+    parse_append_limit, parse_binary_section, parse_extended_status_line, parse_imap_date_time,
+    parse_message_meta, parse_multi_appenduid, preview_param, valid_object_id,
+    validate_catenate_parts, validate_catenate_url, AppendLimit, BinarySection, CatenatePart,
+    ExtendedFolderStatus, MessageMeta, MultiAppendResult,
+};
+pub use imap_rev2::{
+    capability_offered, parse_message_limits, parse_replace_result, session_profile,
+    uid_after_criterion, uid_before_criterion, validate_replace, ImapSessionProfile, LimitKind,
+    MessageLimits, ReplaceResult, REV2_IMPLIED_CAPS,
+};
+pub use imap_urlauth::{
+    build_urlauth_rump, parse_imap_url, plan_urlauth, validate_authorized, validate_rump, ImapUrl,
+    UrlAuthAccess, UrlAuthPlan, UrlFetchResult, UrlMech,
+};
+pub mod pop3;
+pub use pop3::{
+    plan_pop3_download, Pop3AuthMethod, Pop3Capabilities, Pop3Client, Pop3Downloaded,
+    Pop3FetchOptions, Pop3FetchReport, Pop3Listing, Pop3State, Pop3Uid, MAX_POP3_LISTING,
+    MAX_POP3_MESSAGE_BYTES,
+};
 pub mod protocol;
+pub mod send_options;
+pub use send_options::DeliveryOptionsForm;
 pub mod sasl;
 pub use protocol::{
     apply_mailbox_events, attachment_refetch_blocker, compact_uid_set, drain_queue,
-    format_imap_internal_date, imap_label, is_valid_smtp_address, needs_smtputf8, parse_imap_label,
-    parse_uid_set, parse_untagged_event, pending_moves, push_pending_moves_with_client,
-    push_pending_server_changes_with_client, refetch_attachment_with_client, remote_attachment_ref,
-    send_message, send_message_auth, send_queued, send_queued_auth, sync_account,
-    sync_account_auth, sync_with_client_auth, xtext_encode, AppendResult, AttachmentRefetch,
-    AuthCredential, ChangedSinceVanished, ConditionalStoreResult, ConnectionState, DrainReport,
-    DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, FolderStatus, IdleEvent, ImapClient,
-    ImapSearch, MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage,
-    PendingMove, QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef,
-    RemoteFolder, RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient,
-    SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
-    MAX_REFETCH_ATTACHMENT_BYTES,
+    format_imap_internal_date, imap_label, is_valid_hold_until, is_valid_smtp_address,
+    needs_smtputf8, parse_imap_label, parse_uid_set, parse_untagged_event, pending_moves,
+    push_pending_moves_with_client, push_pending_server_changes_with_client,
+    refetch_attachment_with_client, remote_attachment_ref, send_message, send_message_auth,
+    send_queued, send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth,
+    with_mt_priority_header, xtext_decode, xtext_encode, AppendResult, AttachmentRefetch,
+    AuthCredential, ChangedSinceVanished, ConditionalStoreResult, ConnectionState, DeliverBy,
+    DeliverByMode, DrainReport, DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, FolderStatus,
+    FutureRelease, IdleEvent, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
+    MovePushReport, MoveResult, OutgoingMessage, PendingMove, QresyncParams, QresyncSelect,
+    QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder, RemoteMessage, Secret,
+    SelectInfo, ServerChangePushReport, SmtpClient, SmtpReceipt, SmtpSendOptions, SyncReport,
+    Transport, IDLE_REISSUE_SECS, MAX_REFETCH_ATTACHMENT_BYTES,
 };
 pub use sasl::SaslMechanism;
 
@@ -94,11 +123,11 @@ pub use wiring::{
     jmap_auth_for, message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
     perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth,
     perform_live_cycle_auth_with_progress, perform_live_cycle_with_progress,
-    perform_live_vacation_refresh, run_idle_session, upload_drafts_with_client,
-    validate_jmap_session_url, AccountProtocol, AccountSetupForm, CredentialSourceKind,
-    CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault,
-    SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS,
-    SYNC_LIMIT_PER_FOLDER,
+    perform_live_vacation_refresh, perform_pop3_download_with_client, run_idle_session,
+    upload_drafts_with_client, validate_jmap_session_url, AccountProtocol, AccountSetupForm,
+    CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch,
+    QueueStatus, SessionVault, SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV,
+    POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -128,20 +157,23 @@ pub use triage::{
 pub mod interop;
 pub mod regex;
 pub mod sieve;
+pub mod sieve_ext;
 pub use sieve::{
-    evaluate_sieve, managesieve_authenticate_plain_command, managesieve_capability_command,
-    managesieve_checkscript_command, managesieve_deletescript_command,
-    managesieve_getscript_command, managesieve_listscripts_command, managesieve_logout_command,
-    managesieve_noop_command, managesieve_putscript_command, managesieve_renamescript_command,
-    managesieve_setactive_command, managesieve_starttls_command, parse_managesieve_capabilities,
-    parse_managesieve_listscripts, parse_managesieve_response, parse_sieve, plan_vacation_reply,
-    rules_to_sieve, run_vacation_trigger, sieve_matches, vacation_reply_draft,
-    validate_script_name, validate_sieve, AddressPart, Comparator, GeneratedSieve, ManageSieveCaps,
-    ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo, ManageSieveSession,
-    ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext, SieveDiagnostic,
-    SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest, VacationConfig,
-    VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
-    MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
+    date_part_value, evaluate_sieve, managesieve_authenticate_plain_command,
+    managesieve_capability_command, managesieve_checkscript_command,
+    managesieve_deletescript_command, managesieve_getscript_command,
+    managesieve_listscripts_command, managesieve_logout_command, managesieve_noop_command,
+    managesieve_putscript_command, managesieve_renamescript_command, managesieve_setactive_command,
+    managesieve_starttls_command, parse_managesieve_capabilities, parse_managesieve_listscripts,
+    parse_managesieve_response, parse_sieve, plan_vacation_reply, rules_to_sieve,
+    run_vacation_trigger, sieve_matches, vacation_reply_draft, validate_script_name,
+    validate_sieve, AddressPart, BodyTransform, Comparator, DatePart, GeneratedSieve,
+    ManageSieveCaps, ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo,
+    ManageSieveSession, ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext,
+    SieveDiagnostic, SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest,
+    VacationConfig, VacationForm, VacationLedger, VacationReplyDraft, VacationSuppression,
+    VacationTriggerReport, MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES,
+    MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod thread_view;
 pub use thread_view::{
@@ -289,6 +321,11 @@ pub use carddav_transport::{
     CardDavSession, CardDavSyncModel, CardDavSyncRow, DavAuth, DavEndpoint, DavResponse, DavResult,
     DavTransportError, SyncRoundReport as CardDavSyncRoundReport,
 };
+pub mod dav_digest;
+pub use dav_digest::{
+    best_digest_challenge, parse_www_authenticate, DigestAlgorithm, DigestChallenge,
+    DigestResponder, WwwChallenge,
+};
 pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
@@ -308,7 +345,7 @@ pub use deferral::{
 };
 pub mod filter_rules;
 pub use filter_rules::{
-    glob_matches, message_headers, message_size_bytes, ApplyOptions, ApplyReport,
+    fold_case, glob_matches, message_headers, message_size_bytes, ApplyOptions, ApplyReport,
     ConditionExplanation, DiagnosticSeverity, FilterAction, FilterCondition, FilterEvaluation,
     FilterRule, FilterRuleSet, ForwardPlan, Pattern, PlannedAction, RuleDiagnostic, RuleEvaluation,
     TextMatch, MAX_BATCH_MESSAGES, MAX_BODY_SCAN_CHARS, MAX_FILTER_ACTIONS, MAX_FILTER_CONDITIONS,
@@ -339,6 +376,22 @@ pub use quota::{
     validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
     QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
     QUOTA_STALE_AFTER_SECS,
+};
+pub mod imap_shared;
+pub use imap_shared::{
+    effective_rights, validate_metadata_entry, AclChange, AclEntry, AclIdKind, AclIdentifier,
+    AclPrincipal, AclRights, GetMetadataOptions, ListRights, MetadataDepth, MetadataEntry,
+    MetadataResult, Namespace, NamespaceKind, Namespaces, ACL_RIGHT_MEANINGS, MAX_ACL_ENTRIES,
+    MAX_ACL_IDENTIFIER_BYTES, MAX_LISTRIGHTS_GROUPS, MAX_METADATA_ENTRIES, MAX_METADATA_NAME_BYTES,
+    MAX_METADATA_VALUE_BYTES, MAX_NAMESPACES_PER_GROUP, MAX_NAMESPACE_EXTENSIONS,
+};
+pub mod imap_notify;
+pub use imap_notify::{
+    parse_notification, NotifyEvent, NotifyEventKind, NotifyFilter, NotifyGroup,
+    NotifyNotification, NotifyRequest, NotifySetOutcome, MAX_NOTIFICATION_LINE_BYTES,
+    MAX_NOTIFY_EVENTS_PER_GROUP, MAX_NOTIFY_FETCH_ATTS, MAX_NOTIFY_FETCH_ATT_BYTES,
+    MAX_NOTIFY_GROUPS, MAX_NOTIFY_INITIAL_NOTIFICATIONS, MAX_NOTIFY_MAILBOXES,
+    MAX_NOTIFY_MAILBOX_BYTES,
 };
 pub mod itip_queue;
 pub use itip_queue::{
@@ -382,6 +435,35 @@ pub use safety::{
     AttachmentAssessment, AttachmentKind, AttachmentReport, LinkAssessment, MdnDecision, MdnPlan,
     MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
     MAX_BODY_SCAN_BYTES, MAX_LINKS_ASSESSED,
+};
+pub mod mailbox;
+pub use mailbox::{
+    canonical_mailbox, is_valid_mailbox, parse_mailbox as parse_addr_spec, MailDomain, Mailbox,
+    MAX_DOMAIN_BYTES, MAX_LOCAL_BYTES, MAX_MAILBOX_BYTES,
+};
+pub mod imap_multisearch;
+pub use imap_multisearch::{
+    capabilities_offer_multisearch, collect_multisearch_results, parse_multisearch_line,
+    parse_multisearch_source_opts, summarize_multisearch, MultiSearchMailboxResult,
+    MultiSearchRequest, MultiSearchSource, MultiSearchSummary, MAX_MULTISEARCH_MAILBOXES,
+    MAX_MULTISEARCH_MAILBOX_BYTES, MAX_MULTISEARCH_RESULTS, MAX_MULTISEARCH_SOURCES,
+};
+pub mod imap_esearch;
+pub use imap_esearch::{
+    capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_partial_range,
+    parse_sort_line, parse_thread_line, sort_keys_wire, validate_saved_ref,
+    validate_search_charset, EsearchResult, EsearchReturn, PartialRange, PartialResult,
+    SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode, MAX_CHARSET_BYTES, MAX_ESEARCH_RANGES,
+    MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_PARTIAL_PAGE, MAX_RELEVANCY_SCORES, MAX_SORT_KEYS,
+    MAX_SORT_RESULTS, MAX_THREAD_NODES,
+};
+pub mod imap_gmail;
+pub use imap_gmail::{
+    crabby_id_fields, decode_modified_utf7, encode_modified_utf7, gmail_label_wire,
+    gmail_labels_wire, imap_id_wire, parse_gmail_fetch_line, parse_imap_id_line,
+    validate_gmail_label, validate_gmail_raw, within_wire, GmailFetch, GmailLabel, WithinAge,
+    MAX_GMAIL_LABELS, MAX_GMAIL_LABEL_BYTES, MAX_GMAIL_RAW_BYTES, MAX_ID_FIELDS, MAX_ID_NAME_BYTES,
+    MAX_ID_VALUE_BYTES, MAX_WITHIN_SECS,
 };
 pub mod search_index;
 pub mod threading;
@@ -431,10 +513,66 @@ pub struct Address {
     pub email: String,
 }
 
+/// Strip RFC 5322 comments (CFWS) outside quoted strings,
+/// replacing each with one space so tokens never join across a
+/// comment. `None` on an unterminated comment/quote: the tail
+/// is not something another reader would agree on.
+fn strip_address_comments(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut comment_depth = 0i32;
+    for ch in raw.chars() {
+        if comment_depth > 0 {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => {
+                    comment_depth -= 1;
+                    if comment_depth == 0 {
+                        out.push(' ');
+                    }
+                }
+                _ => {}
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+            continue;
+        }
+        if escaped {
+            // Quoted-pair: data, not syntax (so `\\` does not
+            // leave the next quote escaped).
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                out.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                out.push(ch);
+            }
+            '(' if !in_quotes => comment_depth = 1,
+            _ => out.push(ch),
+        }
+    }
+    if in_quotes || comment_depth > 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 impl Address {
     pub fn new(name: Option<&str>, email: &str) -> Self {
         Self {
-            name: name.map(|n| n.trim().trim_matches('"').to_string()),
+            name: name
+                .map(|n| sanitize_display_text(n.trim().trim_matches('"'), 200))
+                .filter(|n| !n.is_empty()),
             email: email.trim().to_string(),
         }
     }
@@ -442,19 +580,94 @@ impl Address {
     /// Parse `Display Name <user@example.com>`, `"Quoted, Name"
     /// <user@example.com>` or a bare `user@example.com`.
     pub fn parse(raw: &str) -> Option<Address> {
-        let raw = raw.trim();
+        // Comments are CFWS: `alice@example.com (Alice)` and
+        // `Alice (the boss) <alice@example.com>` are one
+        // mailbox. A comment after the closing '>' stays
+        // refused (proof83): trailing material after an angle
+        // address is not one address another reader agrees on.
+        {
+            // Last '>' outside any quoted-string: a '>' inside
+            // a quoted local part (`"c>d"@example.com`) is data.
+            let mut in_quotes = false;
+            let mut escaped = false;
+            let mut last_gt = None;
+            for (i, ch) in raw.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && in_quotes {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if !in_quotes && ch == '>' {
+                    last_gt = Some(i);
+                }
+            }
+            if let Some(gt) = last_gt {
+                if !raw[gt + 1..].trim_matches([' ', '\t']).is_empty() {
+                    return None;
+                }
+            }
+        }
+        let stripped = strip_address_comments(raw)?;
+        let raw = stripped.trim_matches([' ', '\t']);
         if raw.is_empty() {
             return None;
         }
-        if let (Some(lt), Some(gt)) = (raw.find('<'), raw.rfind('>')) {
-            if gt <= lt {
+        // Angle brackets inside a quoted-string (display name
+        // or quoted local part) are data, not syntax:
+        // `"a<b" <"c>d"@example.com>` is one mailbox.
+        let (mut lt, mut gt) = (None, None);
+        {
+            let mut in_quotes = false;
+            let mut escaped = false;
+            for (i, ch) in raw.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && in_quotes {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if !in_quotes && ch == '<' && lt.is_none() {
+                    lt = Some(i);
+                } else if !in_quotes && ch == '>' {
+                    gt = Some(i);
+                }
+            }
+        }
+        if let (Some(lt), Some(gt)) = (lt, gt) {
+            // The angle address must be the whole tail: trailing
+            // junk or a second angle address is not one address
+            // another reader would agree on.
+            if gt <= lt || gt != raw.len() - 1 {
                 return None;
             }
-            let email = raw[lt + 1..gt].trim().to_string();
+            let email = raw[lt + 1..gt].trim_matches([' ', '\t']).to_string();
             if !is_valid_email(&email) {
                 return None;
             }
-            let name = sanitize_display_text(raw[..lt].trim().trim_matches('"'), 200);
+            let raw_name = raw[..lt].trim_matches([' ', '\t']);
+            let unquoted =
+                if raw_name.len() >= 2 && raw_name.starts_with('"') && raw_name.ends_with('"') {
+                    // Quoted-string: backslash escapes the next char.
+                    let inner = &raw_name[1..raw_name.len() - 1];
+                    let mut out = String::with_capacity(inner.len());
+                    let mut chars = inner.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            out.push(chars.next()?);
+                        } else if c == '"' {
+                            return None;
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                    out
+                } else if raw_name.contains(['"', '<', '>', '(', ')', ':', ';', ',']) {
+                    return None;
+                } else {
+                    raw_name.to_string()
+                };
+            let name = sanitize_display_text(&unquoted, 200);
             return Some(Address {
                 name: if name.is_empty() { None } else { Some(name) },
                 email,
@@ -477,9 +690,36 @@ impl Address {
     }
 
     pub fn full(&self) -> String {
+        // Render sanitized even if the fields were mutated after
+        // construction: a stored name/email must never inject a
+        // header line or a bidi spoof into outgoing mail. A
+        // mailbox that parses renders in canonical form, so a
+        // quoted local part (`"a b"@example.com`) keeps its
+        // space instead of being whitespace-stripped into a
+        // different mailbox; an unparseable stored value keeps
+        // the old strip-everything-dangerous rendering.
+        let email = match mailbox::canonical_mailbox(self.email.trim()) {
+            Some(canonical) => canonical,
+            None => self
+                .email
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control() && !is_invisible_format(*c))
+                .collect(),
+        };
         match &self.name {
-            Some(n) if !n.is_empty() => format!("{n} <{}>", self.email),
-            _ => self.email.clone(),
+            Some(n) if !sanitize_display_text(n, 200).is_empty() => {
+                let name = sanitize_display_text(n, 200);
+                // Quote a display name carrying specials so the
+                // rendering reparses as one address (`Doe, John`
+                // unquoted would split an address list).
+                let display = if name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c)) {
+                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    name
+                };
+                format!("{display} <{email}>")
+            }
+            _ => email,
         }
     }
 
@@ -503,67 +743,14 @@ impl Address {
     }
 }
 
-/// Deliberately small validation: one `@`, non-empty local part,
-/// a dotted domain, no whitespace or angle brackets. Full RFC 5322
-/// validation belongs with the future SMTP layer.
+/// Whether `email` is one mailbox this crate accepts:
+/// dot-atom or quoted-string local part, named public domain
+/// or domain literal (`[127.0.0.1]`, `[IPv6:...]`). The full
+/// rules and their deliberate narrowings live in
+/// [`mailbox`]; SMTPUTF8 envelope addresses are validated
+/// separately in `protocol`.
 pub fn is_valid_email(email: &str) -> bool {
-    let email = email.trim();
-    if email.is_empty()
-        || email.len() > 254
-        || email
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
-    {
-        return false;
-    }
-    let mut it = email.split('@');
-    let (local, domain) = match (it.next(), it.next(), it.next()) {
-        (Some(l), Some(d), None) => (l, d),
-        _ => return false,
-    };
-    if local.is_empty()
-        || local.len() > 64
-        || local.starts_with('.')
-        || local.ends_with('.')
-        || local.contains("..")
-        || !local.chars().all(|c| {
-            c.is_alphanumeric()
-                || matches!(
-                    c,
-                    '.' | '!'
-                        | '#'
-                        | '$'
-                        | '%'
-                        | '&'
-                        | '\''
-                        | '*'
-                        | '+'
-                        | '-'
-                        | '/'
-                        | '='
-                        | '?'
-                        | '^'
-                        | '_'
-                        | '`'
-                        | '{'
-                        | '|'
-                        | '}'
-                        | '~'
-                )
-        })
-    {
-        return false;
-    }
-    domain.len() >= 4
-        && domain.len() <= 253
-        && domain.contains('.')
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
+    mailbox::is_valid_mailbox(email)
 }
 
 /// Split an address list on commas that are not inside quotes or
@@ -576,8 +763,15 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut depth = 0i32;
+    // Inside a domain literal (`@[IPv6:...]`): ':' ';' ','
+    // are data, not group/list syntax.
+    let mut literal_depth = 0i32;
     let mut comment_depth = 0i32;
     let mut escaped = false;
+    // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
+    // before ':' is not an address, ';' closes the group. A
+    // ';' outside a group is the Outlook separator spelling.
+    let mut in_group = false;
     for ch in raw.chars() {
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
@@ -595,11 +789,33 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             continue;
         }
         match ch {
+            '\\' if in_quotes => {
+                // Quoted-pair: the next char is data, not syntax.
+                cur.push(ch);
+                escaped = true;
+            }
+            '"' if in_quotes && escaped => {
+                cur.push(ch);
+                escaped = false;
+            }
             '"' => {
                 in_quotes = !in_quotes;
                 cur.push(ch);
+                escaped = false;
             }
-            '(' if !in_quotes => comment_depth = 1,
+            _ if in_quotes && escaped => {
+                cur.push(ch);
+                escaped = false;
+            }
+            '[' if !in_quotes => {
+                literal_depth = (literal_depth + 1).min(8);
+                cur.push(ch);
+            }
+            ']' if !in_quotes => {
+                literal_depth = (literal_depth - 1).max(0);
+                cur.push(ch);
+            }
+            '(' if !in_quotes && literal_depth <= 0 => comment_depth = 1,
             '<' if !in_quotes => {
                 depth = (depth + 1).min(8);
                 cur.push(ch);
@@ -608,7 +824,24 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 depth = (depth - 1).max(0);
                 cur.push(ch);
             }
-            ',' if !in_quotes && depth <= 0 => {
+            ':' if !in_quotes && depth <= 0 && literal_depth <= 0 && !in_group => {
+                // Group label (possibly quoted, handled above):
+                // discard it; members follow until ';'.
+                cur.clear();
+                in_group = true;
+            }
+            ';' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                in_group = false;
+                if parts.len() >= MAX_ADDRESSES_PER_FIELD {
+                    break;
+                }
+            }
+            ',' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
                 parts.push(std::mem::take(&mut cur));
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
@@ -617,7 +850,15 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             _ => cur.push(ch),
         }
     }
-    if !cur.trim().is_empty() && parts.len() < MAX_ADDRESSES_PER_FIELD {
+    // An unterminated quote/comment/angle tail is not trusted:
+    // drop that final partial entry, keep completed ones.
+    if !in_quotes
+        && comment_depth == 0
+        && depth <= 0
+        && literal_depth <= 0
+        && !cur.trim().is_empty()
+        && parts.len() < MAX_ADDRESSES_PER_FIELD
+    {
         parts.push(cur);
     }
     parts
@@ -872,6 +1113,62 @@ impl AuthMethod {
     }
 }
 
+/// POP3 account configuration: the download server, the
+/// delete-after-download opt-in (default off: leave mail on
+/// the server), and the persisted seen-UIDL set that makes
+/// the next download pass fetch only new mail. UIDLs are
+/// server-assigned unique-ids (RFC 1939), not credentials;
+/// they are bounded and validated on load so a hostile or
+/// corrupt store cannot grow them without limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pop3AccountConfig {
+    pub server: ServerConfig,
+    pub delete_after_download: bool,
+    /// UIDLs already downloaded into the local Inbox,
+    /// sorted and de-duplicated.
+    pub seen_uidls: Vec<String>,
+}
+
+/// Cap on persisted seen UIDLs per POP3 account. Past the
+/// cap the oldest entries are dropped on record: a dropped
+/// UIDL whose message is still on the server would be
+/// re-downloaded once and re-recorded, never lost.
+pub const MAX_POP3_SEEN_UIDLS: usize = 100_000;
+
+impl Pop3AccountConfig {
+    pub fn new(server: ServerConfig, delete_after_download: bool) -> Self {
+        Pop3AccountConfig {
+            server,
+            delete_after_download,
+            seen_uidls: Vec::new(),
+        }
+    }
+    /// A UIDL is 1-70 printable ASCII octets, no spaces
+    /// (RFC 1939 section 7). Anything else is refused, so a
+    /// seen entry can never smuggle control characters into
+    /// a label or the store.
+    pub fn is_valid_uidl(uidl: &str) -> bool {
+        !uidl.is_empty() && uidl.len() <= 70 && uidl.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    }
+    pub fn seen_set(&self) -> std::collections::HashSet<String> {
+        self.seen_uidls.iter().cloned().collect()
+    }
+    /// Record newly downloaded UIDLs (valid ones only),
+    /// keeping the set sorted, de-duplicated, and capped.
+    pub fn record_seen<'a>(&mut self, uidls: impl IntoIterator<Item = &'a str>) {
+        let mut set: std::collections::BTreeSet<String> = self.seen_uidls.iter().cloned().collect();
+        for uidl in uidls {
+            if Self::is_valid_uidl(uidl) {
+                set.insert(uidl.to_string());
+            }
+        }
+        while set.len() > MAX_POP3_SEEN_UIDLS {
+            set.pop_first();
+        }
+        self.seen_uidls = set.into_iter().collect();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
@@ -879,6 +1176,12 @@ pub struct Account {
     pub email: String,
     pub imap: Option<ServerConfig>,
     pub smtp: Option<ServerConfig>,
+    /// POP3 download configuration when this is a POP3/SMTP
+    /// account. Mutually exclusive with IMAP and JMAP in the
+    /// account dialog: applying one account type clears the
+    /// others, so sync never guesses which transport owns
+    /// the account. SMTP stays the outgoing leg.
+    pub pop3: Option<Pop3AccountConfig>,
     /// JMAP configuration when this is a JMAP account
     /// (Leap-23). Mutually exclusive with IMAP/SMTP in the
     /// account dialog: applying one account type clears the
@@ -1307,16 +1610,27 @@ pub const MAX_RULES_PER_MESSAGE_LOG: usize = 256;
 /// extension, U+200B hiding a lookalike sender). Ordinary
 /// whitespace collapses to single spaces; length is capped by
 /// characters, never splitting a scalar.
+/// Invisible / bidi / tag format characters (extended set
+/// parity with the other Crabby parsers).
+fn is_invisible_format(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut kept = 0usize;
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
-        if matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' | '\u{00ad}')
-        {
+        if is_invisible_format(c) {
             continue;
         }
         if c.is_control() || c.is_whitespace() {
@@ -1460,12 +1774,25 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
         return "attachment".into();
     }
     // Windows reserved device names, with or without extension.
-    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
+    let stem_raw = out.split('.').next().unwrap_or("");
+    // Windows strips trailing spaces/dots from a stem and treats
+    // superscript digits as digits for device names.
+    let stem: String = stem_raw
+        .trim_end_matches([' ', '.'])
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit())
     {
         out = format!("_{out}");
     }
@@ -2031,6 +2358,7 @@ impl MailStore {
             email: email.to_string(),
             imap: None,
             smtp: None,
+            pop3: None,
             jmap: None,
             sync_state: SyncState::NotConfigured,
             auth_method: AuthMethod::Password,
@@ -2409,6 +2737,117 @@ impl MailStore {
             .iter()
             .position(|p| p.account_id == account_id)?;
         Some(self.pending_vacation.remove(index))
+    }
+
+    /// Host half of the local vacation reply (the GUI surface
+    /// Leap-7 left owed): run the stored [`VacationConfig`]
+    /// over one account's Inbox after a sync cycle lands new
+    /// mail. Queued replies materialize exactly like a GUI
+    /// send — a persistent [`QueuedMessage`] in
+    /// `outbox_queue` plus its Outbox message — and are never
+    /// sent here; the next sync cycle drains them. The
+    /// suppression ledger is updated by the trigger itself,
+    /// so re-running over the same Inbox queues nothing twice.
+    /// A queueing failure is named in the report's suppressed
+    /// list (the ledger entry stands, conservatively: no
+    /// duplicate auto-reply) and the draft is kept in Drafts
+    /// so the user can send it by hand. Inactive configs
+    /// (disabled/window/invalid) change nothing.
+    pub fn run_local_vacation_trigger(
+        &mut self,
+        account_id: &str,
+        now_unix: i64,
+    ) -> crate::sieve::VacationTriggerReport {
+        let inbox_ids: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|f| f.account_id == account_id && f.kind == FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .collect();
+        // Newest first, so the bounded batch spends itself on
+        // fresh arrivals rather than old Inbox backlog.
+        let mut messages: Vec<Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.account_id == account_id && inbox_ids.contains(&m.folder_id))
+            .cloned()
+            .collect();
+        messages.sort_by(|a, b| b.date_unix.cmp(&a.date_unix));
+        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
+        let own_refs: Vec<&str> = own.iter().map(|e| e.as_str()).collect();
+        let config = self.vacation.clone();
+        let mut ledger = std::mem::take(&mut self.vacation_replies);
+        let mut next = 0usize;
+        let existing: Vec<String> = self
+            .drafts
+            .iter()
+            .map(|d| d.id.clone())
+            .chain(self.outbox_queue.iter().map(|q| q.draft_id.clone()))
+            .collect();
+        let (drafts, mut report) = crate::sieve::run_vacation_trigger(
+            &config,
+            &messages,
+            &own_refs,
+            &mut ledger,
+            account_id,
+            now_unix,
+            || loop {
+                next += 1;
+                let id = format!("vacation-{now_unix}-{next}");
+                if !existing.contains(&id) {
+                    break id;
+                }
+            },
+        );
+        self.vacation_replies = ledger;
+        if report.inactive.is_some() {
+            return report;
+        }
+        let from = match self.account(account_id) {
+            Some(a) => Address::new(Some(&a.display_name), &a.email),
+            None => Address::new(Some("Demo User"), "demo@crabby.local"),
+        };
+        let outbox_id = self
+            .system_folder(account_id, FolderKind::Outbox)
+            .map(|f| f.id.clone());
+        for draft in drafts {
+            let recipient = draft.to.first().cloned().unwrap_or_default();
+            let outgoing = OutgoingMessage::from_draft(&draft, from.clone(), now_unix);
+            let queued = draft
+                .parsed_send_options()
+                .map_err(crate::MailError::InvalidInput)
+                .and_then(|options| {
+                    QueuedMessage::new_with_options(
+                        &format!("queue-{}", draft.id),
+                        account_id,
+                        &draft.id,
+                        &outgoing,
+                        now_unix,
+                        options,
+                    )
+                });
+            match queued {
+                Ok(queued) => {
+                    self.outbox_queue.retain(|q| q.id != queued.id);
+                    self.outbox_queue.push(queued);
+                    if let Some(outbox) = &outbox_id {
+                        let mut msg = draft.to_message(outbox, from.clone(), now_unix);
+                        msg.id = format!("outbox-{}", draft.id);
+                        msg.flags.draft = false;
+                        self.messages.retain(|m| m.id != msg.id);
+                        self.messages.push(msg);
+                    }
+                }
+                Err(e) => {
+                    report.queued.retain(|(_, to)| to != &recipient);
+                    report
+                        .suppressed
+                        .push((draft.id.clone(), format!("queue failed: {e}")));
+                    self.drafts.push(draft);
+                }
+            }
+        }
+        report
     }
 
     pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
@@ -2797,67 +3236,141 @@ const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 /// `Tue, 15 Dec 2026 16:33:57 -0500` (zone names GMT/UT/EST...
 /// and obsolete two-digit years are handled) into Unix seconds.
 pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
-    let cleaned: String = raw.split('(').next().unwrap_or(raw).replace(',', " ");
-    let toks: Vec<&str> = cleaned.split_whitespace().collect();
-    // Skip an optional weekday token.
-    let toks: &[&str] = match toks.first() {
-        Some(t)
-            if t.chars().all(|c| c.is_ascii_alphabetic())
-                && t.len() <= 3
-                && !MONTHS.contains(t) =>
-        {
-            &toks[1..]
+    // Strip RFC 5322 comments (nested, backslash-escaped)
+    // wherever they appear; an unterminated comment refuses.
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut depth = 0i32;
+    let mut escaped = false;
+    for c in raw.chars() {
+        if depth > 0 {
+            match c {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => depth += 1,
+                ')' if !escaped => depth -= 1,
+                _ => escaped = false,
+            }
+            if c != '\\' {
+                escaped = false;
+            }
+            continue;
         }
-        _ => &toks[..],
-    };
-    if toks.len() < 4 {
+        match c {
+            '(' => {
+                depth = 1;
+                cleaned.push(' ');
+            }
+            ')' => return None,
+            c if c.is_control()
+                || is_invisible_format(c)
+                || (c.is_whitespace() && c != ' ' && c != '\t') =>
+            {
+                return None
+            }
+            c => cleaned.push(c),
+        }
+    }
+    if depth != 0 {
         return None;
     }
-    let day: u32 = toks[0].parse().ok()?;
-    let month = MONTHS.iter().position(|m| *m == toks[1])? as u32 + 1;
-    let mut year: i64 = toks[2].parse().ok()?;
-    if (0..100).contains(&year) {
-        year += if year < 50 { 2000 } else { 1900 };
+    let toks: Vec<&str> = cleaned
+        .split([' ', '\t'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    // Optional weekday: a real weekday name, and it must match
+    // the date it labels (a mismatched weekday is two different
+    // dates in one header).
+    const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    // A comma is grammar only directly after the weekday.
+    let (weekday, toks): (Option<usize>, &[&str]) = match toks.first() {
+        Some(t) => match t.strip_suffix(',') {
+            Some(w) if WEEKDAY_NAMES.iter().any(|n| n.eq_ignore_ascii_case(w)) => (
+                WEEKDAY_NAMES.iter().position(|n| n.eq_ignore_ascii_case(w)),
+                &toks[1..],
+            ),
+            _ if t.contains(',') => return None,
+            _ if WEEKDAY_NAMES.iter().any(|n| n.eq_ignore_ascii_case(t)) => return None,
+            _ => (None, &toks[..]),
+        },
+        None => (None, &toks[..]),
+    };
+    if toks.iter().any(|t| t.contains(',')) {
+        return None;
     }
-    let mut time = toks[3].split(':');
-    let hh: i64 = time.next()?.parse().ok()?;
-    let mm: i64 = time.next().unwrap_or("0").parse().ok()?;
-    let ss: i64 = time.next().unwrap_or("0").parse().ok()?;
-    let offset_secs: i64 = match toks.get(4) {
-        None => 0,
-        Some(z) => {
-            let z = *z;
-            if (z.starts_with('+') || z.starts_with('-'))
-                && z.len() == 5
-                && z[1..].bytes().all(|b| b.is_ascii_digit())
-            {
-                let sign = if z.starts_with('-') { -1 } else { 1 };
-                let zh: i64 = z[1..3].parse().ok()?;
-                let zm: i64 = z[3..5].parse().ok()?;
-                if zh > 23 || zm > 59 {
-                    return None;
-                }
-                sign * (zh * 3600 + zm * 60)
-            } else {
-                match z.to_ascii_uppercase().as_str() {
-                    "UT" | "GMT" | "UTC" | "Z" => 0,
-                    "EST" => -5 * 3600,
-                    "EDT" => -4 * 3600,
-                    "CST" => -6 * 3600,
-                    "CDT" => -5 * 3600,
-                    "MST" => -7 * 3600,
-                    "MDT" => -6 * 3600,
-                    "PST" => -8 * 3600,
-                    "PDT" => -7 * 3600,
-                    _ => 0,
-                }
-            }
+    // Exactly: day month year time zone. Extra tokens are a
+    // second date/zone another reader might honour.
+    if toks.len() != 5 {
+        return None;
+    }
+    let digits = |t: &str, min: usize, max: usize| -> Option<i64> {
+        if t.len() < min || t.len() > max || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let day = digits(toks[0], 1, 2)? as u32;
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(toks[1]))? as u32
+        + 1;
+    // Two-digit (obsolete) or four-digit year only.
+    // Only the obsolete two-digit form is remapped; a
+    // four-digit year is literal (0099 is not 1999) and
+    // year 0000 is refused rather than remapped to 2000.
+    let year = match toks[2].len() {
+        2 => {
+            let y = digits(toks[2], 2, 2)?;
+            y + if y < 50 { 2000 } else { 1900 }
+        }
+        4 => match digits(toks[2], 4, 4)? {
+            0 => return None,
+            y => y,
+        },
+        _ => return None,
+    };
+    let time_parts: Vec<&str> = toks[3].split(':').collect();
+    if !(2..=3).contains(&time_parts.len()) {
+        return None;
+    }
+    let hh = digits(time_parts[0], 2, 2)?;
+    let mm = digits(time_parts[1], 2, 2)?;
+    let ss = if time_parts.len() == 3 {
+        digits(time_parts[2], 2, 2)?
+    } else {
+        0
+    };
+    // Zone is required and must be known: an unknown zone is
+    // not GMT, and -0000 explicitly means "unknown offset".
+    let z = toks[4];
+    let offset_secs: i64 = if (z.starts_with('+') || z.starts_with('-'))
+        && z.len() == 5
+        && z[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        if z == "-0000" {
+            return None;
+        }
+        let sign = if z.starts_with('-') { -1 } else { 1 };
+        let zh: i64 = z[1..3].parse().ok()?;
+        let zm: i64 = z[3..5].parse().ok()?;
+        if zh > 23 || zm > 59 {
+            return None;
+        }
+        sign * (zh * 3600 + zm * 60)
+    } else {
+        match z.to_ascii_uppercase().as_str() {
+            "UT" | "GMT" | "UTC" | "Z" => 0,
+            "EST" => -5 * 3600,
+            "EDT" => -4 * 3600,
+            "CST" => -6 * 3600,
+            "CDT" => -5 * 3600,
+            "MST" => -7 * 3600,
+            "MDT" => -6 * 3600,
+            "PST" => -8 * 3600,
+            "PDT" => -7 * 3600,
+            _ => return None,
         }
     };
-    // Full range validation: negative time fields, impossible
-    // days (31 Feb rolling into March), and years outside the
-    // RFC 2822 four-digit form (whose civil arithmetic would
-    // overflow) are refused, not normalised into another date.
+    // Full range validation: impossible days (31 Feb rolling
+    // into March) are refused, not normalised into another date.
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let dim = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -2866,16 +3379,18 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
         2 => 28,
         _ => 0,
     };
-    if !(0..=9999).contains(&year)
-        || day == 0
-        || day > dim
-        || !(0..=23).contains(&hh)
-        || !(0..=59).contains(&mm)
-        || !(0..=60).contains(&ss)
-    {
+    if day == 0 || day > dim || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
+    let days = days_from_civil(year, month, day);
+    if let Some(want) = weekday {
+        // 1970-01-01 (day 0) was a Thursday (index 3, Mon=0).
+        let actual = (days + 3).rem_euclid(7) as usize;
+        if actual != want {
+            return None;
+        }
+    }
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
 }
 
 /// Short list label in UTC: `16:33` today, `Yesterday`, a weekday
@@ -2935,11 +3450,16 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
     let mut rest = raw;
     let mut header_bytes = 0usize;
     loop {
-        let (line, next) = match rest.find('\n') {
-            Some(i) => (&rest[..i], &rest[i + 1..]),
+        // CRLF, LF, and bare CR all end a header line: a bare
+        // CR left inside a value is a header-smuggling
+        // disagreement with parsers that split on it.
+        let (line, next) = match rest.find(['\r', '\n']) {
+            Some(i) => {
+                let nl = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                (&rest[..i], &rest[i + nl..])
+            }
             None => (rest, ""),
         };
-        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             return (headers, next);
         }
@@ -2949,16 +3469,28 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             // the remainder is body text, never more metadata.
             return (headers, rest);
         }
-        if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            // Folding whitespace with no previous header is
+            // body text, never a header of its own.
+            if headers.is_empty() {
+                return (headers, rest);
+            }
             let last = headers.last_mut().unwrap();
             if last.value.len() < 64 * 1024 {
                 last.value.push(' ');
                 let room = 64 * 1024 - last.value.len();
-                last.value
-                    .push_str(&line.trim().chars().take(room).collect::<String>());
+                last.value.push_str(
+                    &line
+                        .trim_matches([' ', '\t'])
+                        .chars()
+                        .take(room)
+                        .collect::<String>(),
+                );
             }
         } else if let Some(colon) = line.find(':') {
-            let name = line[..colon].trim();
+            // No whitespace before the colon: `Subject : x`
+            // is not a field another reader would agree on.
+            let name = &line[..colon];
             // Header names are RFC 5322 field-name tokens:
             // printable ASCII except ':'. Anything else means
             // this is not a header line at all.
@@ -2973,7 +3505,11 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             }
             headers.push(Header {
                 name: name.to_ascii_lowercase(),
-                value: line[colon + 1..].trim().chars().take(64 * 1024).collect(),
+                value: line[colon + 1..]
+                    .trim_matches([' ', '\t'])
+                    .chars()
+                    .take(64 * 1024)
+                    .collect(),
             });
         } else {
             // Not a header line: treat the remainder as body.
@@ -3004,7 +3540,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut vals: Vec<u8> = Vec::new();
     let mut padding = 0usize;
     for ch in input.chars() {
-        if ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             continue;
         }
         if ch == '=' {
@@ -3029,6 +3565,18 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if padding > 0 && (vals.len() + padding) % 4 != 0 {
         return None;
     }
+    // Canonical trailing bits: the unused low bits of the last
+    // symbol must be zero, else two encodings claim one payload.
+    if let Some(&last) = vals.last() {
+        let unused_mask = match (vals.len() % 4, padding) {
+            (2, _) => 0x0f,
+            (3, _) => 0x03,
+            _ => 0,
+        };
+        if last & unused_mask != 0 {
+            return None;
+        }
+    }
     let mut out = Vec::with_capacity(vals.len() * 3 / 4 + 3);
     for chunk in vals.chunks(4) {
         if chunk.len() < 2 {
@@ -3050,25 +3598,43 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// used to record honest metadata for oversized attachments
 /// instead of allocating the whole decoded body first.
 pub fn base64_decoded_len(input: &str) -> Option<u64> {
+    // Exact parity with base64_decode's shape rules, without
+    // allocating: padding coherence and canonical trailing bits
+    // included, so the claimed size never vouches for a body the
+    // decoder would refuse.
     let mut chars = 0u64;
     let mut padding = 0u64;
+    let mut last_val: Option<u8> = None;
     for ch in input.chars() {
-        if ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             continue;
         }
         if ch == '=' {
             padding += 1;
+            if padding > 2 {
+                return None;
+            }
             continue;
         }
-        if padding > 0 || !B64.iter().any(|&b| b as char == ch) {
+        if padding > 0 {
             return None;
         }
+        last_val = Some(B64.iter().position(|&b| b as char == ch)? as u8);
         chars += 1;
     }
-    if chars % 4 == 1 || padding > 2 {
+    if chars % 4 == 1 || (padding > 0 && (chars + padding) % 4 != 0) {
         return None;
     }
-    let _ = padding;
+    if let Some(last) = last_val {
+        let unused_mask = match chars % 4 {
+            2 => 0x0f,
+            3 => 0x03,
+            _ => 0,
+        };
+        if last & unused_mask != 0 {
+            return None;
+        }
+    }
     Some((chars / 4) * 3 + [0, 0, 1, 2][(chars % 4) as usize])
 }
 
@@ -3094,14 +3660,40 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Transport padding (RFC 2045 rule 3): WSP before a
+        // line break (or at end of input) is padding added in
+        // transit, never body data; a meant space is `=20`.
+        // Header Q-encoding has no line structure, so it keeps
+        // its spaces.
+        if !header_q && matches!(bytes[i], b' ' | b'\t') {
+            let mut j = i;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] == b'\n' || bytes[j] == b'\r' {
+                i = j;
+                continue;
+            }
+        }
         match bytes[i] {
             b'=' => {
-                if i + 1 < bytes.len() && (bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r') {
-                    // Soft break: skip = and the CRLF/LF.
-                    i += 1;
-                    while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
-                        i += 1;
+                // Soft break: `=` (+ transport padding) + CRLF
+                // or LF. A bare CR or a following blank line is
+                // data, eaten exactly one break.
+                let mut j = i + 1;
+                if !header_q {
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
                     }
+                }
+                if j < bytes.len() && bytes[j] == b'\n' && (j == i + 1 || !header_q) {
+                    i = j + 1;
+                } else if j + 1 < bytes.len()
+                    && bytes[j] == b'\r'
+                    && bytes[j + 1] == b'\n'
+                    && (j == i + 1 || !header_q)
+                {
+                    i = j + 2;
                 } else if i + 2 < bytes.len() {
                     let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
                     if let Ok(v) = u8::from_str_radix(hex, 16) {
@@ -3127,6 +3719,78 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Quoted-printable encode a text body (RFC 2045): CRLF line
+/// endings, soft breaks keep lines <= 75 chars, trailing
+/// space/tab on a logical line is `=20`/`=09` so transport
+/// padding rules cannot eat it. Non-ASCII bytes are encoded,
+/// so the result is pure ASCII.
+pub fn encode_quoted_printable(input: &str) -> String {
+    let mut out = String::new();
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let bytes = line.as_bytes();
+        let mut col = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let token: String = match b {
+                b' ' | b'\t' if idx + 1 < bytes.len() => (b as char).to_string(),
+                33..=60 | 62..=126 => (b as char).to_string(),
+                _ => format!("={b:02X}"),
+            };
+            if col + token.len() > 72 && col > 0 {
+                // Soft break; a literal space/tab must not be
+                // left as the last char before it (padding).
+                if out.ends_with(' ') || out.ends_with('\t') {
+                    let pad = out.pop().unwrap();
+                    out.push_str(if pad == ' ' { "=20" } else { "=09" });
+                }
+                out.push_str("=\r\n");
+                col = 0;
+            }
+            col += token.len();
+            out.push_str(&token);
+        }
+        if lines.peek().is_some() {
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// Whether a text body cannot go out as raw 8bit without
+/// risking corruption: a line over the RFC 5322 998-octet
+/// limit (900 leaves margin), trailing WSP a relay may strip
+/// as transport padding, or control bytes other than tab.
+pub(crate) fn text_body_needs_quoted_printable(body: &str) -> bool {
+    body.split('\n').any(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        line.len() > 900
+            || line.ends_with([' ', '\t'])
+            || line.chars().any(|c| c.is_control() && c != '\t')
+    })
+}
+
+/// RFC 2231 parameter value for a possibly non-ASCII filename:
+/// ASCII stays a quoted string, non-ASCII becomes
+/// `name*=utf-8''percent-encoded` (never raw UTF-8 in a
+/// parameter, which strict parsers mangle).
+pub(crate) fn mime_filename_param(name: &str, filename: &str) -> String {
+    if filename.is_ascii() {
+        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{name}=\"{escaped}\"")
+    } else {
+        let mut encoded = String::new();
+        for b in filename.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        format!("{name}*=utf-8''{encoded}")
+    }
 }
 
 /// Leap-5 single-byte charsets beyond the original set:
@@ -3259,13 +3923,275 @@ const KOI8_U_HIGH: [u16; 128] = [
     0x042C, 0x042B, 0x0417, 0x0428, 0x042D, 0x0429, 0x0427, 0x042A,
 ];
 
+/// Remaining single-byte charsets (2026-12-22): the rest of
+/// the ISO-8859 family (-3/-4/-6/-8/-10/-11/-13/-14/-16),
+/// Windows-874 and -1253..-1258, IBM866, MacRoman, and
+/// TIS-620, so no registered single-byte MIME charset falls
+/// back to lossy UTF-8 any more. Tables enumerated byte by
+/// byte against a reference codec; undefined slots are
+/// U+FFFD and the ISO C1 range stays U+FFFD via
+/// `decode_single_byte`. Windows-874 differs from TIS-620
+/// in the 0x80..=0xA0 range (euro/quotes/NBSP) and
+/// ISO-8859-11 differs from TIS-620 only at 0xA0 (NBSP), so
+/// all three keep separate tables rather than aliasing.
+const ISO_8859_3_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x0126, 0x02D8, 0x00A3,
+    0x00A4, 0xFFFD, 0x0124, 0x00A7, 0x00A8, 0x0130, 0x015E, 0x011E, 0x0134, 0x00AD, 0xFFFD, 0x017B,
+    0x00B0, 0x0127, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x0125, 0x00B7, 0x00B8, 0x0131, 0x015F, 0x011F,
+    0x0135, 0x00BD, 0xFFFD, 0x017C, 0x00C0, 0x00C1, 0x00C2, 0xFFFD, 0x00C4, 0x010A, 0x0108, 0x00C7,
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, 0xFFFD, 0x00D1, 0x00D2, 0x00D3,
+    0x00D4, 0x0120, 0x00D6, 0x00D7, 0x011C, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x016C, 0x015C, 0x00DF,
+    0x00E0, 0x00E1, 0x00E2, 0xFFFD, 0x00E4, 0x010B, 0x0109, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB,
+    0x00EC, 0x00ED, 0x00EE, 0x00EF, 0xFFFD, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x0121, 0x00F6, 0x00F7,
+    0x011D, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x016D, 0x015D, 0x02D9,
+];
+const ISO_8859_4_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x0104, 0x0138, 0x0156,
+    0x00A4, 0x0128, 0x013B, 0x00A7, 0x00A8, 0x0160, 0x0112, 0x0122, 0x0166, 0x00AD, 0x017D, 0x00AF,
+    0x00B0, 0x0105, 0x02DB, 0x0157, 0x00B4, 0x0129, 0x013C, 0x02C7, 0x00B8, 0x0161, 0x0113, 0x0123,
+    0x0167, 0x014A, 0x017E, 0x014B, 0x0100, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x012E,
+    0x010C, 0x00C9, 0x0118, 0x00CB, 0x0116, 0x00CD, 0x00CE, 0x012A, 0x0110, 0x0145, 0x014C, 0x0136,
+    0x00D4, 0x00D5, 0x00D6, 0x00D7, 0x00D8, 0x0172, 0x00DA, 0x00DB, 0x00DC, 0x0168, 0x016A, 0x00DF,
+    0x0101, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x012F, 0x010D, 0x00E9, 0x0119, 0x00EB,
+    0x0117, 0x00ED, 0x00EE, 0x012B, 0x0111, 0x0146, 0x014D, 0x0137, 0x00F4, 0x00F5, 0x00F6, 0x00F7,
+    0x00F8, 0x0173, 0x00FA, 0x00FB, 0x00FC, 0x0169, 0x016B, 0x02D9,
+];
+const ISO_8859_6_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0xFFFD, 0xFFFD, 0xFFFD,
+    0x00A4, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x060C, 0x00AD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x061B,
+    0xFFFD, 0xFFFD, 0xFFFD, 0x061F, 0xFFFD, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627,
+    0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F, 0x0630, 0x0631, 0x0632, 0x0633,
+    0x0634, 0x0635, 0x0636, 0x0637, 0x0638, 0x0639, 0x063A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0x0640, 0x0641, 0x0642, 0x0643, 0x0644, 0x0645, 0x0646, 0x0647, 0x0648, 0x0649, 0x064A, 0x064B,
+    0x064C, 0x064D, 0x064E, 0x064F, 0x0650, 0x0651, 0x0652, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+];
+const ISO_8859_8_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0xFFFD, 0x00A2, 0x00A3,
+    0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x00D7, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x00F7, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2017,
+    0x05D0, 0x05D1, 0x05D2, 0x05D3, 0x05D4, 0x05D5, 0x05D6, 0x05D7, 0x05D8, 0x05D9, 0x05DA, 0x05DB,
+    0x05DC, 0x05DD, 0x05DE, 0x05DF, 0x05E0, 0x05E1, 0x05E2, 0x05E3, 0x05E4, 0x05E5, 0x05E6, 0x05E7,
+    0x05E8, 0x05E9, 0x05EA, 0xFFFD, 0xFFFD, 0x200E, 0x200F, 0xFFFD,
+];
+const ISO_8859_10_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x0104, 0x0112, 0x0122,
+    0x012A, 0x0128, 0x0136, 0x00A7, 0x013B, 0x0110, 0x0160, 0x0166, 0x017D, 0x00AD, 0x016A, 0x014A,
+    0x00B0, 0x0105, 0x0113, 0x0123, 0x012B, 0x0129, 0x0137, 0x00B7, 0x013C, 0x0111, 0x0161, 0x0167,
+    0x017E, 0x2015, 0x016B, 0x014B, 0x0100, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x012E,
+    0x010C, 0x00C9, 0x0118, 0x00CB, 0x0116, 0x00CD, 0x00CE, 0x00CF, 0x00D0, 0x0145, 0x014C, 0x00D3,
+    0x00D4, 0x00D5, 0x00D6, 0x0168, 0x00D8, 0x0172, 0x00DA, 0x00DB, 0x00DC, 0x00DD, 0x00DE, 0x00DF,
+    0x0101, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x012F, 0x010D, 0x00E9, 0x0119, 0x00EB,
+    0x0117, 0x00ED, 0x00EE, 0x00EF, 0x00F0, 0x0146, 0x014D, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x0169,
+    0x00F8, 0x0173, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x0138,
+];
+const ISO_8859_11_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x0E01, 0x0E02, 0x0E03,
+    0x0E04, 0x0E05, 0x0E06, 0x0E07, 0x0E08, 0x0E09, 0x0E0A, 0x0E0B, 0x0E0C, 0x0E0D, 0x0E0E, 0x0E0F,
+    0x0E10, 0x0E11, 0x0E12, 0x0E13, 0x0E14, 0x0E15, 0x0E16, 0x0E17, 0x0E18, 0x0E19, 0x0E1A, 0x0E1B,
+    0x0E1C, 0x0E1D, 0x0E1E, 0x0E1F, 0x0E20, 0x0E21, 0x0E22, 0x0E23, 0x0E24, 0x0E25, 0x0E26, 0x0E27,
+    0x0E28, 0x0E29, 0x0E2A, 0x0E2B, 0x0E2C, 0x0E2D, 0x0E2E, 0x0E2F, 0x0E30, 0x0E31, 0x0E32, 0x0E33,
+    0x0E34, 0x0E35, 0x0E36, 0x0E37, 0x0E38, 0x0E39, 0x0E3A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x0E3F,
+    0x0E40, 0x0E41, 0x0E42, 0x0E43, 0x0E44, 0x0E45, 0x0E46, 0x0E47, 0x0E48, 0x0E49, 0x0E4A, 0x0E4B,
+    0x0E4C, 0x0E4D, 0x0E4E, 0x0E4F, 0x0E50, 0x0E51, 0x0E52, 0x0E53, 0x0E54, 0x0E55, 0x0E56, 0x0E57,
+    0x0E58, 0x0E59, 0x0E5A, 0x0E5B, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+];
+const ISO_8859_13_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x201D, 0x00A2, 0x00A3,
+    0x00A4, 0x201E, 0x00A6, 0x00A7, 0x00D8, 0x00A9, 0x0156, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00C6,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x201C, 0x00B5, 0x00B6, 0x00B7, 0x00F8, 0x00B9, 0x0157, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0x00E6, 0x0104, 0x012E, 0x0100, 0x0106, 0x00C4, 0x00C5, 0x0118, 0x0112,
+    0x010C, 0x00C9, 0x0179, 0x0116, 0x0122, 0x0136, 0x012A, 0x013B, 0x0160, 0x0143, 0x0145, 0x00D3,
+    0x014C, 0x00D5, 0x00D6, 0x00D7, 0x0172, 0x0141, 0x015A, 0x016A, 0x00DC, 0x017B, 0x017D, 0x00DF,
+    0x0105, 0x012F, 0x0101, 0x0107, 0x00E4, 0x00E5, 0x0119, 0x0113, 0x010D, 0x00E9, 0x017A, 0x0117,
+    0x0123, 0x0137, 0x012B, 0x013C, 0x0161, 0x0144, 0x0146, 0x00F3, 0x014D, 0x00F5, 0x00F6, 0x00F7,
+    0x0173, 0x0142, 0x015B, 0x016B, 0x00FC, 0x017C, 0x017E, 0x2019,
+];
+const ISO_8859_14_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x1E02, 0x1E03, 0x00A3,
+    0x010A, 0x010B, 0x1E0A, 0x00A7, 0x1E80, 0x00A9, 0x1E82, 0x1E0B, 0x1EF2, 0x00AD, 0x00AE, 0x0178,
+    0x1E1E, 0x1E1F, 0x0120, 0x0121, 0x1E40, 0x1E41, 0x00B6, 0x1E56, 0x1E81, 0x1E57, 0x1E83, 0x1E60,
+    0x1EF3, 0x1E84, 0x1E85, 0x1E61, 0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7,
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x0174, 0x00D1, 0x00D2, 0x00D3,
+    0x00D4, 0x00D5, 0x00D6, 0x1E6A, 0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00DD, 0x0176, 0x00DF,
+    0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB,
+    0x00EC, 0x00ED, 0x00EE, 0x00EF, 0x0175, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x1E6B,
+    0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x0177, 0x00FF,
+];
+const ISO_8859_16_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0x00A0, 0x0104, 0x0105, 0x0141,
+    0x20AC, 0x201E, 0x0160, 0x00A7, 0x0161, 0x00A9, 0x0218, 0x00AB, 0x0179, 0x00AD, 0x017A, 0x017B,
+    0x00B0, 0x00B1, 0x010C, 0x0142, 0x017D, 0x201D, 0x00B6, 0x00B7, 0x017E, 0x010D, 0x0219, 0x00BB,
+    0x0152, 0x0153, 0x0178, 0x017C, 0x00C0, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x0106, 0x00C6, 0x00C7,
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x0110, 0x0143, 0x00D2, 0x00D3,
+    0x00D4, 0x0150, 0x00D6, 0x015A, 0x0170, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x0118, 0x021A, 0x00DF,
+    0x00E0, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x0107, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB,
+    0x00EC, 0x00ED, 0x00EE, 0x00EF, 0x0111, 0x0144, 0x00F2, 0x00F3, 0x00F4, 0x0151, 0x00F6, 0x015B,
+    0x0171, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x0119, 0x021B, 0x00FF,
+];
+const WINDOWS_874_HIGH: [u16; 128] = [
+    0x20AC, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2026, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x00A0, 0x0E01, 0x0E02, 0x0E03,
+    0x0E04, 0x0E05, 0x0E06, 0x0E07, 0x0E08, 0x0E09, 0x0E0A, 0x0E0B, 0x0E0C, 0x0E0D, 0x0E0E, 0x0E0F,
+    0x0E10, 0x0E11, 0x0E12, 0x0E13, 0x0E14, 0x0E15, 0x0E16, 0x0E17, 0x0E18, 0x0E19, 0x0E1A, 0x0E1B,
+    0x0E1C, 0x0E1D, 0x0E1E, 0x0E1F, 0x0E20, 0x0E21, 0x0E22, 0x0E23, 0x0E24, 0x0E25, 0x0E26, 0x0E27,
+    0x0E28, 0x0E29, 0x0E2A, 0x0E2B, 0x0E2C, 0x0E2D, 0x0E2E, 0x0E2F, 0x0E30, 0x0E31, 0x0E32, 0x0E33,
+    0x0E34, 0x0E35, 0x0E36, 0x0E37, 0x0E38, 0x0E39, 0x0E3A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x0E3F,
+    0x0E40, 0x0E41, 0x0E42, 0x0E43, 0x0E44, 0x0E45, 0x0E46, 0x0E47, 0x0E48, 0x0E49, 0x0E4A, 0x0E4B,
+    0x0E4C, 0x0E4D, 0x0E4E, 0x0E4F, 0x0E50, 0x0E51, 0x0E52, 0x0E53, 0x0E54, 0x0E55, 0x0E56, 0x0E57,
+    0x0E58, 0x0E59, 0x0E5A, 0x0E5B, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+];
+const WINDOWS_1253_HIGH: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0xFFFD, 0x2030, 0xFFFD, 0x2039,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0x2122, 0xFFFD, 0x203A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x00A0, 0x0385, 0x0386, 0x00A3,
+    0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0xFFFD, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x2015,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x0384, 0x00B5, 0x00B6, 0x00B7, 0x0388, 0x0389, 0x038A, 0x00BB,
+    0x038C, 0x00BD, 0x038E, 0x038F, 0x0390, 0x0391, 0x0392, 0x0393, 0x0394, 0x0395, 0x0396, 0x0397,
+    0x0398, 0x0399, 0x039A, 0x039B, 0x039C, 0x039D, 0x039E, 0x039F, 0x03A0, 0x03A1, 0xFFFD, 0x03A3,
+    0x03A4, 0x03A5, 0x03A6, 0x03A7, 0x03A8, 0x03A9, 0x03AA, 0x03AB, 0x03AC, 0x03AD, 0x03AE, 0x03AF,
+    0x03B0, 0x03B1, 0x03B2, 0x03B3, 0x03B4, 0x03B5, 0x03B6, 0x03B7, 0x03B8, 0x03B9, 0x03BA, 0x03BB,
+    0x03BC, 0x03BD, 0x03BE, 0x03BF, 0x03C0, 0x03C1, 0x03C2, 0x03C3, 0x03C4, 0x03C5, 0x03C6, 0x03C7,
+    0x03C8, 0x03C9, 0x03CA, 0x03CB, 0x03CC, 0x03CD, 0x03CE, 0xFFFD,
+];
+const WINDOWS_1254_HIGH: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0xFFFD, 0x0178, 0x00A0, 0x00A1, 0x00A2, 0x00A3,
+    0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x00BA, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0x00BF, 0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7,
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x011E, 0x00D1, 0x00D2, 0x00D3,
+    0x00D4, 0x00D5, 0x00D6, 0x00D7, 0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x0130, 0x015E, 0x00DF,
+    0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB,
+    0x00EC, 0x00ED, 0x00EE, 0x00EF, 0x011F, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7,
+    0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x0131, 0x015F, 0x00FF,
+];
+const WINDOWS_1255_HIGH: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0xFFFD, 0x2039,
+    0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0xFFFD, 0x203A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x00A0, 0x00A1, 0x00A2, 0x00A3,
+    0x20AA, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x00D7, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x00F7, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0x00BF, 0x05B0, 0x05B1, 0x05B2, 0x05B3, 0x05B4, 0x05B5, 0x05B6, 0x05B7,
+    0x05B8, 0x05B9, 0xFFFD, 0x05BB, 0x05BC, 0x05BD, 0x05BE, 0x05BF, 0x05C0, 0x05C1, 0x05C2, 0x05C3,
+    0x05F0, 0x05F1, 0x05F2, 0x05F3, 0x05F4, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0x05D0, 0x05D1, 0x05D2, 0x05D3, 0x05D4, 0x05D5, 0x05D6, 0x05D7, 0x05D8, 0x05D9, 0x05DA, 0x05DB,
+    0x05DC, 0x05DD, 0x05DE, 0x05DF, 0x05E0, 0x05E1, 0x05E2, 0x05E3, 0x05E4, 0x05E5, 0x05E6, 0x05E7,
+    0x05E8, 0x05E9, 0x05EA, 0xFFFD, 0xFFFD, 0x200E, 0x200F, 0xFFFD,
+];
+const WINDOWS_1256_HIGH: [u16; 128] = [
+    0x20AC, 0x067E, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0679, 0x2039,
+    0x0152, 0x0686, 0x0698, 0x0688, 0x06AF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x06A9, 0x2122, 0x0691, 0x203A, 0x0153, 0x200C, 0x200D, 0x06BA, 0x00A0, 0x060C, 0x00A2, 0x00A3,
+    0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x06BE, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x061B, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0x061F, 0x06C1, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627,
+    0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F, 0x0630, 0x0631, 0x0632, 0x0633,
+    0x0634, 0x0635, 0x0636, 0x00D7, 0x0637, 0x0638, 0x0639, 0x063A, 0x0640, 0x0641, 0x0642, 0x0643,
+    0x00E0, 0x0644, 0x00E2, 0x0645, 0x0646, 0x0647, 0x0648, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB,
+    0x0649, 0x064A, 0x00EE, 0x00EF, 0x064B, 0x064C, 0x064D, 0x064E, 0x00F4, 0x064F, 0x0650, 0x00F7,
+    0x0651, 0x00F9, 0x0652, 0x00FB, 0x00FC, 0x200E, 0x200F, 0x06D2,
+];
+const WINDOWS_1257_HIGH: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0xFFFD, 0x201E, 0x2026, 0x2020, 0x2021, 0xFFFD, 0x2030, 0xFFFD, 0x2039,
+    0xFFFD, 0x00A8, 0x02C7, 0x00B8, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0x2122, 0xFFFD, 0x203A, 0xFFFD, 0x00AF, 0x02DB, 0xFFFD, 0x00A0, 0xFFFD, 0x00A2, 0x00A3,
+    0x00A4, 0xFFFD, 0x00A6, 0x00A7, 0x00D8, 0x00A9, 0x0156, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00C6,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00F8, 0x00B9, 0x0157, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0x00E6, 0x0104, 0x012E, 0x0100, 0x0106, 0x00C4, 0x00C5, 0x0118, 0x0112,
+    0x010C, 0x00C9, 0x0179, 0x0116, 0x0122, 0x0136, 0x012A, 0x013B, 0x0160, 0x0143, 0x0145, 0x00D3,
+    0x014C, 0x00D5, 0x00D6, 0x00D7, 0x0172, 0x0141, 0x015A, 0x016A, 0x00DC, 0x017B, 0x017D, 0x00DF,
+    0x0105, 0x012F, 0x0101, 0x0107, 0x00E4, 0x00E5, 0x0119, 0x0113, 0x010D, 0x00E9, 0x017A, 0x0117,
+    0x0123, 0x0137, 0x012B, 0x013C, 0x0161, 0x0144, 0x0146, 0x00F3, 0x014D, 0x00F5, 0x00F6, 0x00F7,
+    0x0173, 0x0142, 0x015B, 0x016B, 0x00FC, 0x017C, 0x017E, 0x02D9,
+];
+const WINDOWS_1258_HIGH: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0xFFFD, 0x2039,
+    0x0152, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0xFFFD, 0x203A, 0x0153, 0xFFFD, 0xFFFD, 0x0178, 0x00A0, 0x00A1, 0x00A2, 0x00A3,
+    0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x00BA, 0x00BB,
+    0x00BC, 0x00BD, 0x00BE, 0x00BF, 0x00C0, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x00C5, 0x00C6, 0x00C7,
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x0300, 0x00CD, 0x00CE, 0x00CF, 0x0110, 0x00D1, 0x0309, 0x00D3,
+    0x00D4, 0x01A0, 0x00D6, 0x00D7, 0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x01AF, 0x0303, 0x00DF,
+    0x00E0, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x00E5, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB,
+    0x0301, 0x00ED, 0x00EE, 0x00EF, 0x0111, 0x00F1, 0x0323, 0x00F3, 0x00F4, 0x01A1, 0x00F6, 0x00F7,
+    0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x01B0, 0x20AB, 0x00FF,
+];
+const IBM866_HIGH: [u16; 128] = [
+    0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B,
+    0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427,
+    0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433,
+    0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557,
+    0x255D, 0x255C, 0x255B, 0x2510, 0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+    0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567, 0x2568, 0x2564, 0x2565, 0x2559,
+    0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B,
+    0x044C, 0x044D, 0x044E, 0x044F, 0x0401, 0x0451, 0x0404, 0x0454, 0x0407, 0x0457, 0x040E, 0x045E,
+    0x00B0, 0x2219, 0x00B7, 0x221A, 0x2116, 0x00A4, 0x25A0, 0x00A0,
+];
+const MAC_ROMAN_HIGH: [u16; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3,
+    0x00E5, 0x00E7, 0x00E9, 0x00E8, 0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, 0x2020, 0x00B0, 0x00A2, 0x00A3,
+    0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA,
+    0x00BA, 0x03A9, 0x00E6, 0x00F8, 0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153, 0x2013, 0x2014, 0x201C, 0x201D,
+    0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE,
+    0x00CF, 0x00CC, 0x00D3, 0x00D4, 0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+];
+const TIS_620_HIGH: [u16; 128] = [
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008A, 0x008B,
+    0x008C, 0x008D, 0x008E, 0x008F, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009A, 0x009B, 0x009C, 0x009D, 0x009E, 0x009F, 0xFFFD, 0x0E01, 0x0E02, 0x0E03,
+    0x0E04, 0x0E05, 0x0E06, 0x0E07, 0x0E08, 0x0E09, 0x0E0A, 0x0E0B, 0x0E0C, 0x0E0D, 0x0E0E, 0x0E0F,
+    0x0E10, 0x0E11, 0x0E12, 0x0E13, 0x0E14, 0x0E15, 0x0E16, 0x0E17, 0x0E18, 0x0E19, 0x0E1A, 0x0E1B,
+    0x0E1C, 0x0E1D, 0x0E1E, 0x0E1F, 0x0E20, 0x0E21, 0x0E22, 0x0E23, 0x0E24, 0x0E25, 0x0E26, 0x0E27,
+    0x0E28, 0x0E29, 0x0E2A, 0x0E2B, 0x0E2C, 0x0E2D, 0x0E2E, 0x0E2F, 0x0E30, 0x0E31, 0x0E32, 0x0E33,
+    0x0E34, 0x0E35, 0x0E36, 0x0E37, 0x0E38, 0x0E39, 0x0E3A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0x0E3F,
+    0x0E40, 0x0E41, 0x0E42, 0x0E43, 0x0E44, 0x0E45, 0x0E46, 0x0E47, 0x0E48, 0x0E49, 0x0E4A, 0x0E4B,
+    0x0E4C, 0x0E4D, 0x0E4E, 0x0E4F, 0x0E50, 0x0E51, 0x0E52, 0x0E53, 0x0E54, 0x0E55, 0x0E56, 0x0E57,
+    0x0E58, 0x0E59, 0x0E5A, 0x0E5B, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+];
+
 /// Decode bytes in a MIME charset to text. UTF-8, US-ASCII,
-/// ISO-8859-1/-2/-5/-7/-9/-15, Windows-1250/-1251/-1252,
-/// KOI8-R/-U, UTF-16LE/BE and UTF-32LE/BE (BOM or declared)
-/// are exact; anything else (e.g. Shift_JIS, GB18030, EUC-JP
-/// multi-byte encodings, which need full mapping tables this
-/// crate does not carry yet) falls back to lossy UTF-8
-/// rather than failing the whole message.
+/// the full ISO-8859 family (-1..-11, -13..-16),
+/// Windows-874/-1250..-1258, KOI8-R/-U, IBM866, MacRoman,
+/// TIS-620, UTF-16LE/BE and UTF-32LE/BE (BOM or declared)
+/// are exact, as are the multi-byte encodings in
+/// [`charset_mb`] (Shift_JIS/Windows-31J, EUC-JP,
+/// ISO-2022-JP, GBK/GB2312, GB18030 incl. its four-byte
+/// plane, Big5-HKSCS, EUC-KR/Windows-949, ISO-2022-KR);
+/// anything else falls back to lossy UTF-8 rather than
+/// failing the whole message.
 pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
     // Normalize: strip quotes, RFC 2047 language tag
     // (`utf-8*en`), and common alias spellings.
@@ -3278,22 +4204,70 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
         .trim()
         .to_ascii_lowercase()
         .replace('_', "-");
-    let cs = match cs.as_str() {
-        "utf8" | "x-utf-8" => "utf-8".to_string(),
-        "ascii" | "us-ascii" | "iso-ir-6" | "ansi-x3.4-1968" => "us-ascii".to_string(),
-        "latin1" | "iso8859-1" | "iso88591" | "iso-8859" => "iso-8859-1".to_string(),
-        "latin9" | "iso8859-15" => "iso-8859-15".to_string(),
-        "cp1252" | "x-cp1252" | "windows1252" => "windows-1252".to_string(),
-        "latin2" | "iso8859-2" | "iso88592" => "iso-8859-2".to_string(),
-        "cyrillic" | "iso8859-5" | "iso88595" => "iso-8859-5".to_string(),
-        "greek" | "iso8859-7" | "iso88597" | "ecma-118" => "iso-8859-7".to_string(),
-        "latin5" | "turkish" | "iso8859-9" | "iso88599" => "iso-8859-9".to_string(),
-        "cp1250" | "x-cp1250" | "windows1250" => "windows-1250".to_string(),
-        "cp1251" | "x-cp1251" | "windows1251" => "windows-1251".to_string(),
-        "koi8" | "cskoi8r" => "koi8-r".to_string(),
-        other => other.to_string(),
-    };
+    // `iso-8859-1:1987` carries a version suffix, not a
+    // different charset.
+    let cs = cs.split(':').next().unwrap_or("").trim().to_string();
+    let cs =
+        match cs.as_str() {
+            "utf8" | "x-utf-8" | "unicode-1-1-utf-8" | "utf-8-mac" => "utf-8".to_string(),
+            "ascii" | "us-ascii" | "iso-ir-6" | "ansi-x3.4-1968" => "us-ascii".to_string(),
+            "latin1" | "latin-1" | "iso8859-1" | "iso88591" | "iso-8859" | "cp819" | "ibm819"
+            | "csisolatin1" | "iso-ir-100" | "l1" => "iso-8859-1".to_string(),
+            "latin9" | "iso8859-15" => "iso-8859-15".to_string(),
+            "cp1252" | "x-cp1252" | "windows1252" | "ms1252" => "windows-1252".to_string(),
+            "latin2" | "latin-2" | "iso8859-2" | "iso88592" | "csisolatin2" | "iso-ir-101" => {
+                "iso-8859-2".to_string()
+            }
+            "cyrillic" | "iso8859-5" | "iso88595" | "csisolatincyrillic" | "iso-ir-144" => {
+                "iso-8859-5".to_string()
+            }
+            "greek" | "iso8859-7" | "iso88597" | "ecma-118" | "csisolatingreek" | "iso-ir-126" => {
+                "iso-8859-7".to_string()
+            }
+            "latin5" | "latin-5" | "turkish" | "iso8859-9" | "iso88599" | "csisolatin5"
+            | "iso-ir-148" => "iso-8859-9".to_string(),
+            "cp1250" | "x-cp1250" | "windows1250" => "windows-1250".to_string(),
+            "cp1251" | "x-cp1251" | "windows1251" => "windows-1251".to_string(),
+            "koi8" | "cskoi8r" => "koi8-r".to_string(),
+            "latin3" | "latin-3" | "iso8859-3" | "iso88593" | "csisolatin3" | "iso-ir-109"
+            | "l3" => "iso-8859-3".to_string(),
+            "latin4" | "latin-4" | "iso8859-4" | "iso88594" | "csisolatin4" | "iso-ir-110"
+            | "l4" => "iso-8859-4".to_string(),
+            "arabic" | "iso8859-6" | "iso88596" | "csisolatinarabic" | "iso-ir-127"
+            | "ecma-114" | "asmo-708" => "iso-8859-6".to_string(),
+            "hebrew" | "iso8859-8" | "iso88598" | "csisolatinhebrew" | "iso-ir-138"
+            | "iso-8859-8-e" | "iso-8859-8-i" => "iso-8859-8".to_string(),
+            "latin6" | "latin-6" | "iso8859-10" | "iso885910" | "csisolatin6" | "iso-ir-157"
+            | "l6" => "iso-8859-10".to_string(),
+            "iso8859-11" | "iso885911" => "iso-8859-11".to_string(),
+            "latin7" | "latin-7" | "iso8859-13" | "iso885913" | "l7" => "iso-8859-13".to_string(),
+            "latin8" | "latin-8" | "iso8859-14" | "iso885914" | "csisolatin8" | "iso-ir-199"
+            | "iso-celtic" | "l8" => "iso-8859-14".to_string(),
+            "latin10" | "latin-10" | "iso8859-16" | "iso885916" | "csisolatin10" | "iso-ir-226"
+            | "l10" => "iso-8859-16".to_string(),
+            "cp874" | "x-cp874" | "windows874" => "windows-874".to_string(),
+            "cp1253" | "x-cp1253" | "windows1253" => "windows-1253".to_string(),
+            "cp1254" | "x-cp1254" | "windows1254" => "windows-1254".to_string(),
+            "cp1255" | "x-cp1255" | "windows1255" => "windows-1255".to_string(),
+            "cp1256" | "x-cp1256" | "windows1256" => "windows-1256".to_string(),
+            "cp1257" | "x-cp1257" | "windows1257" => "windows-1257".to_string(),
+            "cp1258" | "x-cp1258" | "windows1258" => "windows-1258".to_string(),
+            "cp866" | "csibm866" | "866" => "ibm866".to_string(),
+            "macintosh" | "macroman" | "mac-roman" | "csmacintosh" | "x-mac-roman" => {
+                "macintosh".to_string()
+            }
+            "tis620" | "tis-620-2533" => "tis-620".to_string(),
+            other => other.to_string(),
+        };
+    if let Some(text) = charset_mb::decode_multi_byte(bytes, &cs) {
+        return text;
+    }
     match cs.as_str() {
+        // A UTF-8 BOM is framing, not body text.
+        "utf-8" => {
+            String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+                .into_owned()
+        }
         "us-ascii" => bytes
             .iter()
             .map(|&b| if b < 0x80 { b as char } else { '\u{fffd}' })
@@ -3359,6 +4333,25 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
         "windows-1251" => decode_single_byte(bytes, &WINDOWS_1251_HIGH),
         "koi8-r" => decode_single_byte(bytes, &KOI8_R_HIGH),
         "koi8-u" => decode_single_byte(bytes, &KOI8_U_HIGH),
+        "iso-8859-3" => decode_single_byte(bytes, &ISO_8859_3_HIGH),
+        "iso-8859-4" => decode_single_byte(bytes, &ISO_8859_4_HIGH),
+        "iso-8859-6" => decode_single_byte(bytes, &ISO_8859_6_HIGH),
+        "iso-8859-8" => decode_single_byte(bytes, &ISO_8859_8_HIGH),
+        "iso-8859-10" => decode_single_byte(bytes, &ISO_8859_10_HIGH),
+        "iso-8859-11" => decode_single_byte(bytes, &ISO_8859_11_HIGH),
+        "iso-8859-13" => decode_single_byte(bytes, &ISO_8859_13_HIGH),
+        "iso-8859-14" => decode_single_byte(bytes, &ISO_8859_14_HIGH),
+        "iso-8859-16" => decode_single_byte(bytes, &ISO_8859_16_HIGH),
+        "windows-874" => decode_single_byte(bytes, &WINDOWS_874_HIGH),
+        "windows-1253" => decode_single_byte(bytes, &WINDOWS_1253_HIGH),
+        "windows-1254" => decode_single_byte(bytes, &WINDOWS_1254_HIGH),
+        "windows-1255" => decode_single_byte(bytes, &WINDOWS_1255_HIGH),
+        "windows-1256" => decode_single_byte(bytes, &WINDOWS_1256_HIGH),
+        "windows-1257" => decode_single_byte(bytes, &WINDOWS_1257_HIGH),
+        "windows-1258" => decode_single_byte(bytes, &WINDOWS_1258_HIGH),
+        "ibm866" => decode_single_byte(bytes, &IBM866_HIGH),
+        "macintosh" => decode_single_byte(bytes, &MAC_ROMAN_HIGH),
+        "tis-620" => decode_single_byte(bytes, &TIS_620_HIGH),
         "utf-16" | "utf-16le" | "utf-16be" => {
             let (big_endian, body) = if bytes.starts_with(&[0xFE, 0xFF]) {
                 (true, &bytes[2..])
@@ -3417,7 +4410,12 @@ pub fn decode_header_value(value: &str) -> String {
             break;
         };
         let between = &rest[..start];
-        if !(last_was_encoded && between.trim().is_empty()) {
+        if !(last_was_encoded
+            && !between.is_empty()
+            && between
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')))
+        {
             out.push_str(between);
         }
         let after = &rest[start + 2..];
@@ -3436,6 +4434,7 @@ pub fn decode_header_value(value: &str) -> String {
             // malformed words stay literal text, never decoded
             // into unbounded output.
             if charset.is_empty()
+                || payload.is_empty()
                 || charset.len() > 64
                 || !charset
                     .chars()
@@ -3448,7 +4447,37 @@ pub fn decode_header_value(value: &str) -> String {
             }
             let bytes = match encoding.to_ascii_uppercase().as_str() {
                 "B" => base64_decode(payload)?,
-                "Q" => decode_quoted_printable(payload, true),
+                "Q" => {
+                    // Q payload: no raw '?', and every '=' is a
+                    // two-hex-digit escape. Anything else stays
+                    // literal instead of decoding around junk.
+                    let b = payload.as_bytes();
+                    let mut i = 0;
+                    let mut ok = true;
+                    while i < b.len() {
+                        match b[i] {
+                            b'?' => {
+                                ok = false;
+                                break;
+                            }
+                            b'=' => {
+                                if i + 2 >= b.len()
+                                    || !b[i + 1].is_ascii_hexdigit()
+                                    || !b[i + 2].is_ascii_hexdigit()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                i += 3;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    if !ok {
+                        return None;
+                    }
+                    decode_quoted_printable(payload, true)
+                }
                 _ => return None,
             };
             let text = decode_charset(&bytes, charset);
@@ -3511,7 +4540,57 @@ fn parse_id_list(raw: &str) -> Vec<String> {
 /// RFC 2231 forms are folded in: `filename*=utf-8''%E2%82%AC.txt`
 /// and continuations `filename*0*=...; filename*1*=...` both
 /// surface as plain `filename`. At most 32 params, first wins.
+/// Strip RFC 2045 comments outside quoted strings (a comment
+/// may sit anywhere CFWS may: `text/plain (note); charset=x`,
+/// `boundary=(note)"BB"`). Replaced by one space; an
+/// unterminated comment drops the rest of the value.
+fn strip_mime_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut comment_depth = 0i32;
+    for ch in raw.chars() {
+        if comment_depth > 0 {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => {
+                    comment_depth -= 1;
+                    if comment_depth == 0 {
+                        out.push(' ');
+                    }
+                }
+                _ => {}
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+            continue;
+        }
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                out.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                out.push(ch);
+            }
+            '(' if !in_quotes => comment_depth = 1,
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
+    let raw = strip_mime_comments(&raw.chars().take(16 * 1024).collect::<String>());
+    let raw = raw.as_str();
     // Split on ';' outside quotes.
     let mut segments: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -3539,10 +4618,29 @@ fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
         }
     }
     segments.push(cur);
+    // `multipart / mixed` is the same type with CFWS around
+    // the slash; anything that is not a token/token pair is
+    // not a type another reader would agree on, so it reads
+    // as the RFC 2045 default text/plain. (Disposition values
+    // parsed through here ignore the main value.)
     let main = segments
         .first()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .and_then(|v| {
+            let (t, sub) = v.split_once('/')?;
+            let (t, sub) = (
+                t.trim().to_ascii_lowercase(),
+                sub.trim().to_ascii_lowercase(),
+            );
+            let token = |x: &str| {
+                !x.is_empty()
+                    && x.len() <= 64
+                    && x.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+                    })
+            };
+            (token(&t) && token(&sub)).then(|| format!("{t}/{sub}"))
+        })
         .unwrap_or_else(|| "text/plain".to_string());
     let mut raw_params: Vec<(String, String)> = Vec::new();
     for seg in segments.iter().skip(1).take(64) {
@@ -3706,7 +4804,25 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
     let mut parts: Vec<&str> = Vec::new();
     let mut current: Option<usize> = None; // byte offset of part start
     let mut pos = 0usize;
-    for line in body.split_inclusive('\n') {
+    // Lines end CRLF, LF, or bare CR (the same agreement as
+    // the header block, so a delimiter cannot hide from one
+    // reader and split for another).
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        match rest.find(['\r', '\n']) {
+            Some(i) => {
+                let nl = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                lines.push(&rest[..i + nl]);
+                rest = &rest[i + nl..];
+            }
+            None => {
+                lines.push(rest);
+                break;
+            }
+        }
+    }
+    for line in lines {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = trimmed.strip_prefix(&marker) {
             let rest_trim = rest.trim_end_matches([' ', '\t']);
@@ -3715,11 +4831,10 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
                     // Part content ends before the CRLF that
                     // precedes this delimiter line.
                     let mut end = pos;
-                    if body[..end].ends_with('\n') {
+                    if body[..end].ends_with("\r\n") {
+                        end -= 2;
+                    } else if body[..end].ends_with(['\r', '\n']) {
                         end -= 1;
-                        if body[..end].ends_with('\r') {
-                            end -= 1;
-                        }
                     }
                     parts.push(&body[start..end.max(start)]);
                 }
@@ -3787,13 +4902,20 @@ pub struct ParsedMessage {
     pub list_subscribe: Option<String>,
 }
 
-fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
-    match encoding
-        .unwrap_or("7bit")
-        .trim()
+/// `Base64 (generated by X)`, `quoted-printable;`: the
+/// encoding is one token; comments/CFWS around it are not
+/// part of its name.
+fn normalize_transfer_encoding(encoding: Option<&str>) -> String {
+    let raw = strip_mime_comments(encoding.unwrap_or("7bit"));
+    raw.split([';', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
         .to_ascii_lowercase()
-        .as_str()
-    {
+}
+
+fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
+    match normalize_transfer_encoding(encoding).as_str() {
         "base64" => base64_decode(body).unwrap_or_else(|| body.as_bytes().to_vec()),
         "quoted-printable" => decode_quoted_printable(body, false),
         _ => body.as_bytes().to_vec(),
@@ -3806,7 +4928,7 @@ fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
 /// decoded then truncated (their encoded form is already in
 /// memory as part of the raw message).
 fn decode_transfer_capped(body: &str, encoding: Option<&str>, cap: usize) -> (Vec<u8>, u64) {
-    let enc = encoding.unwrap_or("7bit").trim().to_ascii_lowercase();
+    let enc = normalize_transfer_encoding(encoding);
     if enc == "base64" {
         if let Some(total) = base64_decoded_len(body) {
             if total > cap as u64 {
@@ -3829,12 +4951,7 @@ fn decode_transfer_capped(body: &str, encoding: Option<&str>, cap: usize) -> (Ve
 /// surfaces instead of saving encoded garbage as the file.
 /// `8bit`/`binary` bodies pass through byte-exact.
 pub fn decode_transfer_bytes(body: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, String> {
-    match encoding
-        .unwrap_or("7bit")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match normalize_transfer_encoding(encoding).as_str() {
         "base64" => base64_decode(&String::from_utf8_lossy(body))
             .ok_or_else(|| "server returned invalid base64 for this part".to_string()),
         "quoted-printable" => Ok(decode_quoted_printable(
@@ -3879,21 +4996,24 @@ fn collect_parts(
     depth: usize,
     section: &str,
     budget: &mut MimeBudget,
+    default_ctype: &str,
 ) {
     budget.parts += 1;
     if budget.parts > MAX_MIME_PARTS {
         return;
     }
     let (ctype, params) =
-        parse_content_type(get_header(headers, "content-type").unwrap_or("text/plain"));
+        parse_content_type(get_header(headers, "content-type").unwrap_or(default_ctype));
     let disposition = get_header(headers, "content-disposition").unwrap_or("");
-    let filename = param(&params, "name")
-        .map(str::to_string)
-        .or_else(|| {
-            let (_, dparams) = parse_content_type(disposition);
-            param(&dparams, "filename").map(str::to_string)
-        })
-        .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
+    // Content-Disposition filename is authoritative; the
+    // Content-Type name parameter is the fallback.
+    let filename = {
+        let (_, dparams) = parse_content_type(disposition);
+        param(&dparams, "filename")
+            .map(str::to_string)
+            .or_else(|| param(&params, "name").map(str::to_string))
+    }
+    .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
     let encoding = get_header(headers, "content-transfer-encoding");
     let disposition_attachment = disposition
         .trim()
@@ -3916,6 +5036,14 @@ fn collect_parts(
                     format!("{section}.{index}")
                 };
                 let (ph, pbody) = parse_headers(chunk);
+                // RFC 2046: multipart/digest parts default to
+                // message/rfc822, every other multipart to
+                // text/plain.
+                let child_default = if ctype == "multipart/digest" {
+                    "message/rfc822"
+                } else {
+                    "text/plain"
+                };
                 collect_parts(
                     &ph,
                     pbody,
@@ -3926,6 +5054,7 @@ fn collect_parts(
                     depth + 1,
                     &child,
                     budget,
+                    child_default,
                 );
             }
             return;
@@ -4129,6 +5258,7 @@ fn collect_parts_owned(
         depth,
         section,
         budget,
+        "text/plain",
     );
 }
 
@@ -4154,6 +5284,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         0,
         "",
         &mut budget,
+        "text/plain",
     );
     let from = decoded("from").and_then(|v| Address::parse(&v));
     let reply_to = decoded("reply-to").and_then(|v| Address::parse(&v));
@@ -4342,6 +5473,12 @@ pub struct ComposeDraft {
     /// confirmed a plaintext downgrade for. No key material,
     /// no passphrase, ever.
     pub crypto_state: Option<String>,
+    /// Compose delivery options (serialized
+    /// `SmtpSendOptions`: DSN / REQUIRETLS / FUTURERELEASE /
+    /// DELIVERBY / MT-PRIORITY). `None` = plain submission.
+    /// Persisted with the draft and carried into the queued
+    /// message at queue time; never silently dropped.
+    pub send_options: Option<String>,
 }
 
 impl ComposeDraft {
@@ -4369,6 +5506,7 @@ impl ComposeDraft {
             uploaded_revision: None,
             pgp_mime_content_type: None,
             crypto_state: None,
+            send_options: None,
         }
     }
 
@@ -4410,6 +5548,27 @@ impl ComposeDraft {
         } else {
             "Not saved yet".into()
         }
+    }
+
+    /// Parsed delivery options (`None` text = plain
+    /// submission). A corrupt stored record is an error,
+    /// never a silent downgrade to plain.
+    pub fn parsed_send_options(&self) -> Result<SmtpSendOptions, String> {
+        match &self.send_options {
+            None => Ok(SmtpSendOptions::default()),
+            Some(text) => SmtpSendOptions::parse(text).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Set delivery options from the compose form; the
+    /// default clears the field so plain drafts stay plain.
+    pub fn set_send_options(&mut self, options: &SmtpSendOptions, now_unix: i64) {
+        self.send_options = if options.is_default() {
+            None
+        } else {
+            Some(options.serialize())
+        };
+        self.touch(now_unix);
     }
 
     /// Blocking problems that stop queueing to the Outbox.
@@ -4467,6 +5626,9 @@ impl ComposeDraft {
             errors.push(format!(
                 "attachments total {attachment_bytes} bytes, over the {MAX_TOTAL_STORED_ATTACHMENT_BYTES} byte cap"
             ));
+        }
+        if let Err(e) = self.parsed_send_options() {
+            errors.push(format!("delivery options are invalid: {e}"));
         }
         for att in &self.attachments {
             if att.data.is_empty() && att.size_bytes > 0 {
@@ -4641,7 +5803,7 @@ impl Condition {
             let needle = needle.trim();
             !needle.is_empty()
                 && needle.chars().count() <= 256
-                && hay.to_lowercase().contains(&needle.to_lowercase())
+                && filter_rules::fold_case(hay).contains(&filter_rules::fold_case(needle))
         };
         match self {
             Condition::FromContains(n) => {
@@ -4651,6 +5813,7 @@ impl Condition {
                 .to
                 .iter()
                 .chain(&msg.cc)
+                .chain(&msg.bcc)
                 .any(|a| contains(&a.display(), n) || contains(&a.email, n)),
             Condition::SubjectContains(n) => contains(&msg.subject, n),
             Condition::BodyContains(n) => {
@@ -4664,14 +5827,7 @@ impl Condition {
             Condition::HasAttachment => msg.has_attachment(),
             Condition::IsUnread => msg.is_unread(),
             Condition::FromDomain(n) => {
-                let want = n.trim().trim_start_matches('@').to_ascii_lowercase();
-                !want.is_empty()
-                    && msg
-                        .from
-                        .email
-                        .rsplit('@')
-                        .next()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(&want))
+                filter_rules::sender_domain_matches(&msg.from.email, n, false)
             }
             Condition::LabelContains(n) => msg.labels.iter().any(|l| contains(l, n)),
             Condition::AttachmentNameContains(n) => {
@@ -5651,6 +6807,7 @@ fn folder_status_json(status: FolderStatus) -> Json {
         ("uid_next".into(), num(status.uid_next)),
         ("uid_validity".into(), num(status.uid_validity)),
         ("highest_modseq".into(), num(status.highest_modseq)),
+        ("deleted".into(), num(status.deleted)),
     ])
 }
 
@@ -5665,6 +6822,7 @@ fn folder_status_from_json(j: &Json) -> Option<FolderStatus> {
         uid_next: get("uid_next"),
         uid_validity: get("uid_validity"),
         highest_modseq: get("highest_modseq"),
+        deleted: get("deleted"),
     };
     (status != FolderStatus::default()).then_some(status)
 }
@@ -5793,6 +6951,56 @@ fn vacation_from_json(j: Option<&Json>) -> Option<JmapVacation> {
         subject: bounded("subject", 998),
         text_body: bounded("text_body", 65_536),
         html_body: bounded("html_body", 65_536),
+    })
+}
+
+fn pop3_json(p: &Option<Pop3AccountConfig>) -> Json {
+    match p {
+        None => Json::Null,
+        Some(p) => Json::Obj(vec![
+            ("server".into(), server_json(&Some(p.server.clone()))),
+            (
+                "delete_after_download".into(),
+                Json::Bool(p.delete_after_download),
+            ),
+            ("seen_uidls".into(), strings_json(&p.seen_uidls)),
+        ]),
+    }
+}
+
+fn pop3_from_json(j: Option<&Json>) -> Option<Pop3AccountConfig> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    let server = server_from_json(j.get("server"))?;
+    if server.host.is_empty() || server.port == 0 {
+        return None;
+    }
+    // Seen UIDLs are validated, de-duplicated, sorted, and
+    // capped on load: a hostile store cannot inject control
+    // characters or unbounded state through them.
+    let mut seen: Vec<String> = j
+        .get("seen_uidls")
+        .and_then(Json::as_arr)
+        .map(|a| {
+            a.iter()
+                .take(MAX_POP3_SEEN_UIDLS)
+                .filter_map(Json::as_str)
+                .filter(|u| Pop3AccountConfig::is_valid_uidl(u))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    seen.sort();
+    seen.dedup();
+    Some(Pop3AccountConfig {
+        server,
+        delete_after_download: j
+            .get("delete_after_download")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+        seen_uidls: seen,
     })
 }
 
@@ -5986,6 +7194,7 @@ impl MailStore {
                                 ("email".into(), Json::Str(a.email.clone())),
                                 ("imap".into(), server_json(&a.imap)),
                                 ("smtp".into(), server_json(&a.smtp)),
+                                ("pop3".into(), pop3_json(&a.pop3)),
                                 ("jmap".into(), jmap_json(&a.jmap)),
                                 ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
                                 ("auth_method".into(), Json::Str(a.auth_method.as_str())),
@@ -6214,6 +7423,10 @@ impl MailStore {
                                     "crypto_state".into(),
                                     d.crypto_state.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "send_options".into(),
+                                    d.send_options.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -6353,6 +7566,14 @@ impl MailStore {
                                 (
                                     "jmap_email_id".into(),
                                     q.jmap_email_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "send_options".into(),
+                                    if q.send_options.is_default() {
+                                        Json::Null
+                                    } else {
+                                        Json::Str(q.send_options.serialize())
+                                    },
                                 ),
                             ])
                         })
@@ -6543,6 +7764,8 @@ impl MailStore {
                 email: a.str_or("email", ""),
                 imap: server_from_json(a.get("imap")),
                 smtp: server_from_json(a.get("smtp")),
+                // Absent in older stores: not a POP3 account.
+                pop3: pop3_from_json(a.get("pop3")),
                 // Absent in older stores: not a JMAP account.
                 jmap: jmap_from_json(a.get("jmap")),
                 sync_state: a
@@ -6743,6 +7966,14 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string)
                     .filter(|v| v.len() <= 8192),
+                // Kept verbatim (bounded); parsed strictly at
+                // validate/queue time so a corrupt record is
+                // named there, not silently dropped here.
+                send_options: d
+                    .get("send_options")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 512),
             });
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
@@ -6840,6 +8071,20 @@ impl MailStore {
             });
         }
         for q in j.get("outbox_queue").and_then(Json::as_arr).unwrap_or(&[]) {
+            // Delivery options parse strictly: a corrupt
+            // record parks the entry as Failed with the
+            // reason named, never a silent plain send.
+            // Absent in older stores = plain submission.
+            let (send_options, options_error) = match q.get("send_options").and_then(Json::as_str) {
+                None => (SmtpSendOptions::default(), None),
+                Some(text) => match SmtpSendOptions::parse(text) {
+                    Ok(options) => (options, None),
+                    Err(e) => (
+                        SmtpSendOptions::default(),
+                        Some(format!("stored delivery options are invalid: {e}")),
+                    ),
+                },
+            };
             store.outbox_queue.push(QueuedMessage {
                 id: q.str_or("id", ""),
                 account_id: q.str_or("account_id", ""),
@@ -6858,20 +8103,25 @@ impl MailStore {
                     .and_then(Json::as_i64)
                     .unwrap_or(0),
                 // Sending recovers to Queued (crash mid-send).
-                state: q
-                    .get("state")
-                    .and_then(Json::as_str)
-                    .and_then(QueueState::from_str)
-                    .unwrap_or(QueueState::Queued),
-                last_error: q
-                    .get("last_error")
-                    .and_then(Json::as_str)
-                    .map(str::to_string),
+                state: if options_error.is_some() {
+                    QueueState::Failed
+                } else {
+                    q.get("state")
+                        .and_then(Json::as_str)
+                        .and_then(QueueState::from_str)
+                        .unwrap_or(QueueState::Queued)
+                },
+                last_error: options_error.or_else(|| {
+                    q.get("last_error")
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                }),
                 jmap_email_id: q
                     .get("jmap_email_id")
                     .and_then(Json::as_str)
                     .filter(|v| !v.is_empty() && v.len() <= 255)
                     .map(str::to_string),
+                send_options,
             });
         }
         // Absent in older stores: empty incremental state.
@@ -7893,7 +9143,7 @@ mod tests {
         assert!(Address::parse("not an address").is_none());
         assert!(Address::parse("missing@dot").is_none());
         assert!(!is_valid_email("two@@example.com"));
-        let list = parse_address_list("\"Chen, Maya\" <maya@example.com>, sam@example.com");
+        let list = parse_address_list(r#""Chen, \"Maya\"" <maya@example.com>, sam@example.com"#);
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].email, "sam@example.com");
     }
@@ -8291,6 +9541,69 @@ mod tests {
             SyncState::from_str("offline-stub"),
             Some(SyncState::Offline)
         );
+    }
+
+    #[test]
+    fn send_options_survive_draft_and_queue_store_round_trip() {
+        let mut store = demo_mailbox(NOW);
+        let account = store.accounts[0].id.clone();
+        let options = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify::success_and_failure()),
+            dsn_ret: Some(DsnRet::Headers),
+            dsn_orcpt: true,
+            require_tls: true,
+            mt_priority: Some(5),
+            ..Default::default()
+        };
+        let mut draft = ComposeDraft::new("draft-opts", &account, NOW);
+        draft.to = vec!["alice@example.com".into()];
+        draft.subject = "Options".into();
+        draft.body = "body".into();
+        draft.set_send_options(&options, NOW);
+        assert!(draft.validate().is_empty(), "{:?}", draft.validate());
+        store.drafts.push(draft.clone());
+        let from = Address::new(Some("Demo"), &store.accounts[0].email.clone());
+        let outgoing = OutgoingMessage::from_draft(&draft, from, NOW);
+        store.outbox_queue.push(
+            QueuedMessage::new_with_options(
+                "queue-draft-opts",
+                &account,
+                &draft.id,
+                &outgoing,
+                NOW,
+                options.clone(),
+            )
+            .unwrap(),
+        );
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.drafts, store.drafts);
+        assert_eq!(back.outbox_queue, store.outbox_queue);
+        assert_eq!(back.outbox_queue[0].send_options, options);
+        // Corrupt stored options park the entry as Failed
+        // with the reason named; the mail is kept, not sent
+        // plain and not dropped.
+        let corrupt = store
+            .serialize()
+            .replace(&options.serialize(), "v1;priority=99");
+        let back = MailStore::deserialize(&corrupt).unwrap();
+        assert_eq!(back.outbox_queue[0].state, QueueState::Failed);
+        assert!(
+            back.outbox_queue[0]
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("delivery options"),
+            "{:?}",
+            back.outbox_queue[0].last_error
+        );
+        // A draft with corrupt options cannot queue.
+        let mut bad = draft.clone();
+        bad.send_options = Some("v1;bogus=1".into());
+        assert!(bad
+            .validate()
+            .iter()
+            .any(|e| e.contains("delivery options")));
+        assert!(bad.queue_outbox(NOW).is_err());
     }
 
     #[test]
@@ -8708,6 +10021,103 @@ mod tests {
     }
 
     #[test]
+    fn charset_decoding_covers_remaining_single_byte_family() {
+        // Whole-table pins: decoding all 256 bytes in each
+        // charset added 2026-12-22 must keep the exact
+        // codepoint sum and U+FFFD count enumerated against
+        // a reference codec (undefined slots + ISO C1 range
+        // are U+FFFD, never raw controls or lossy-UTF-8
+        // collapse of neighbouring bytes).
+        let all: Vec<u8> = (0u16..=255).map(|b| b as u8).collect();
+        for (name, sum, replacements) in [
+            ("iso-8859-3", 2586337u32, 39usize),
+            ("iso-8859-4", 2131888, 32),
+            ("iso-8859-6", 5131034, 77),
+            ("iso-8859-8", 4534897, 68),
+            ("iso-8859-10", 2138393, 32),
+            ("iso-8859-11", 2945360, 40),
+            ("iso-8859-13", 2162035, 32),
+            ("iso-8859-14", 2293293, 32),
+            ("iso-8859-16", 2154744, 32),
+            ("windows-874", 2429680, 31),
+            ("windows-1253", 1341301, 17),
+            ("windows-1254", 631093, 7),
+            ("windows-1255", 1763772, 23),
+            ("windows-1256", 288161, 0),
+            ("windows-1257", 961600, 12),
+            ("windows-1258", 772808, 9),
+            ("ibm866", 580306, 0),
+            ("macintosh", 480955, 0),
+            ("tis-620", 3010733, 41),
+        ] {
+            let text = decode_charset(&all, name);
+            assert_eq!(text.chars().count(), 256, "{name}");
+            assert_eq!(text.chars().map(u32::from).sum::<u32>(), sum, "{name}");
+            assert_eq!(
+                text.chars().filter(|&c| c == '\u{fffd}').count(),
+                replacements,
+                "{name}"
+            );
+            assert!(
+                !text.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)),
+                "{name} leaked a C1 control"
+            );
+        }
+        // Spot checks, one signature character per charset.
+        for (byte, name, want) in [
+            (0xAB, "iso-8859-3", '\u{11e}'),
+            (0xA2, "iso-8859-4", '\u{138}'),
+            (0xAC, "iso-8859-6", '\u{60c}'),
+            (0xE0, "iso-8859-8", '\u{5d0}'),
+            (0xD0, "iso-8859-10", '\u{d0}'),
+            (0xA1, "iso-8859-11", '\u{e01}'),
+            (0xA5, "iso-8859-13", '\u{201e}'),
+            (0xD0, "iso-8859-14", '\u{174}'),
+            (0xAA, "iso-8859-16", '\u{218}'),
+            (0x80, "windows-874", '\u{20ac}'),
+            (0x80, "windows-1253", '\u{20ac}'),
+            (0xD0, "windows-1254", '\u{11e}'),
+            (0xE0, "windows-1255", '\u{5d0}'),
+            (0xA1, "windows-1256", '\u{60c}'),
+            (0x84, "windows-1257", '\u{201e}'),
+            (0xD5, "windows-1258", '\u{1a0}'),
+            (0x80, "ibm866", '\u{410}'),
+            (0x8E, "macintosh", '\u{e9}'),
+            (0xA1, "tis-620", '\u{e01}'),
+        ] {
+            assert_eq!(decode_charset(&[byte], name), want.to_string(), "{name}");
+        }
+        // The Thai trio really differ where the standards
+        // differ: TIS-620 leaves 0xA0 undefined, ISO-8859-11
+        // maps it to NBSP, Windows-874 adds euro/quotes.
+        assert_eq!(decode_charset(&[0xA0], "tis-620"), "\u{fffd}");
+        assert_eq!(decode_charset(&[0xA0], "iso-8859-11"), "\u{a0}");
+        assert_eq!(decode_charset(&[0x80], "tis-620"), "\u{fffd}");
+        assert_eq!(decode_charset(&[0x93], "windows-874"), "\u{201c}");
+        // IANA/common aliases, case and underscore spellings.
+        assert_eq!(decode_charset(&[0xAB], "Latin3"), "\u{11e}");
+        assert_eq!(decode_charset(&[0xAC], "csISOLatinArabic"), "\u{60c}");
+        assert_eq!(decode_charset(&[0xE0], "iso-8859-8-i"), "\u{5d0}");
+        assert_eq!(decode_charset(&[0xAA], "iso-ir-226"), "\u{218}");
+        assert_eq!(decode_charset(&[0x80], "cp1253"), "\u{20ac}");
+        assert_eq!(decode_charset(&[0x80], "CP866"), "\u{410}");
+        assert_eq!(decode_charset(&[0x8E], "x-mac-roman"), "\u{e9}");
+        assert_eq!(decode_charset(&[0xA1], "TIS_620"), "\u{e01}");
+        // Undefined slots stay in sync: one U+FFFD per byte,
+        // neighbours unaffected (no lossy-UTF-8 resync).
+        assert_eq!(
+            decode_charset(&[b'a', 0xA5, b'b', 0xFF], "iso-8859-3"),
+            "a\u{fffd}b\u{2d9}"
+        );
+        // Encoded-word subject + body in a new charset flow
+        // through MIME parsing end to end.
+        let raw = "From: a@example.com\r\nSubject: =?ISO-8859-8?B?4A==?=\r\nContent-Type: text/plain; charset=windows-1256\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=A1\r\n";
+        let parsed = parse_mime_message(raw);
+        assert_eq!(parsed.subject, "\u{5d0}");
+        assert!(parsed.body_text.contains('\u{60c}'), "{}", parsed.body_text);
+    }
+
+    #[test]
     fn attachment_bytes_and_snooze_survive_store_round_trip() {
         let mut store = demo_mailbox(1_797_422_400);
         let inbox = store
@@ -9035,6 +10445,83 @@ mod tests {
         assert_eq!(list[0].email, "maya@example.com");
     }
     #[test]
+    fn local_vacation_trigger_host_queues_outbox_once() {
+        let now = 1_700_100_000;
+        let mut store = MailStore::new();
+        let acc = store.add_account("Me", "me@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let outbox = store
+            .system_folder(&acc, FolderKind::Outbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut human = parse_mime_message(
+            "From: Person <person@example.com>\r\nTo: me@example.com\r\nSubject: Question\r\n\r\nHi\r\n",
+        )
+        .into_message(&acc, &inbox, now - 60);
+        human.id = "m-human".into();
+        human.date_unix = now - 60;
+        store.messages.push(human);
+        // Disabled by default: inactive, nothing queued.
+        let report = store.run_local_vacation_trigger(&acc, now);
+        assert!(report.inactive.is_some());
+        assert!(store.outbox_queue.is_empty());
+        // Enabled via the form model, as the GUI saves it.
+        store.vacation = VacationForm {
+            enabled: true,
+            subject: "Away".into(),
+            message: "Back on Monday.".into(),
+            from_date: String::new(),
+            until_date: String::new(),
+            days: "7".into(),
+            addresses: String::new(),
+        }
+        .to_config()
+        .unwrap();
+        let report = store.run_local_vacation_trigger(&acc, now);
+        assert_eq!(report.queued.len(), 1, "{report:?}");
+        assert_eq!(store.outbox_queue.len(), 1);
+        let queued = &store.outbox_queue[0];
+        assert_eq!(queued.recipients, vec!["person@example.com".to_string()]);
+        assert!(
+            queued.raw_message.contains("Auto-Submitted: auto-replied"),
+            "raw: {}",
+            queued.raw_message
+        );
+        assert!(
+            store
+                .messages
+                .iter()
+                .any(|m| m.folder_id == outbox && m.id.starts_with("outbox-vacation-")),
+            "Outbox message materialized"
+        );
+        assert!(store.drafts.is_empty(), "queued, not left as a draft");
+        // Ledger idempotence: a second arrival pass (next sync)
+        // queues nothing and names the suppression.
+        let report = store.run_local_vacation_trigger(&acc, now + 3600);
+        assert!(report.queued.is_empty());
+        assert_eq!(store.outbox_queue.len(), 1);
+        assert!(
+            report
+                .suppressed
+                .iter()
+                .any(|(_, r)| r.contains("already replied")),
+            "{report:?}"
+        );
+        // Config + ledger survive a store round-trip, so a
+        // restart does not double-reply either.
+        let mut back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert!(back.vacation.enabled);
+        let report = back.run_local_vacation_trigger(&acc, now + 7200);
+        assert!(report.queued.is_empty());
+        assert_eq!(back.outbox_queue.len(), 1);
+    }
+
+    #[test]
     fn leap8_sender_authentication_parse_mime_and_store_round_trip() {
         let raw = "From: Example Bank <alerts@bank.example.com>\r\n\
                    Reply-To: help@bank.example.com\r\n\
@@ -9143,5 +10630,195 @@ mod tests {
             vec!["id-1@example.com".to_string()]
         );
         assert_eq!(back.drafts[0].extra_headers[0].0, "Auto-Submitted");
+    }
+
+    #[test]
+    fn proof83_hostile_address_date_and_base64() {
+        // Trailing junk / a second angle address is not one address.
+        assert!(Address::parse("Maya <maya@example.com> trailing").is_none());
+        assert!(Address::parse("Maya <maya@example.com> <evil@example.com>").is_none());
+        assert!(Address::parse("<maya@example.com> (Maya)").is_none());
+        let quoted = Address::parse(r#""Chen \"Maya\"" <maya@example.com>"#).unwrap();
+        assert_eq!(quoted.email, "maya@example.com");
+        assert!(!quoted.display().contains('\\'));
+        // Address construction / rendering cannot inject headers or spoof.
+        let made = Address::new(
+            Some("Evil\r\nBcc: x@y.example.com\u{202e}"),
+            " maya@example.com ",
+        );
+        assert!(
+            !made.full().contains(['\r', '\n', '\u{202e}']),
+            "{:?}",
+            made.full()
+        );
+        // Email shape: ASCII local, alphabetic TLD of at least two chars, no IP-as-domain.
+        assert!(!is_valid_email("\u{fc}ser@example.com"));
+        assert!(!is_valid_email("maya@example.123"));
+        assert!(!is_valid_email("maya@bb.c"));
+        assert!(!is_valid_email("maya@127.0.0.1"));
+        assert!(is_valid_email("maya@example.co"));
+        // Extended invisible-format set parity.
+        assert_eq!(
+            sanitize_display_text("a\u{34f}b\u{61c}c\u{115f}d\u{180e}e\u{206a}f\u{2800}g\u{3164}h\u{ffa0}i\u{fff9}j\u{fe0f}k\u{1bca0}l\u{1d173}m\u{e0100}n", 100),
+            "abcdefghijklmn"
+        );
+        // Windows reserved stems survive trailing space/dot and superscript forms.
+        assert!(sanitize_attachment_filename("CON .txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("COM0.txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("COM\u{b9}.txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("LPT\u{b2}").starts_with('_'));
+        // RFC 2822 date: unknown zone / extra fields / bogus or mismatched weekday refuse.
+        assert!(parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00 XYZ").is_none());
+        assert!(parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00 +0000 extra").is_none());
+        assert!(parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00:99 +0000").is_none());
+        assert!(parse_rfc2822_date("Xyz, 1 Jan 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("Mon, 1 Jan 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("1 Jan 970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("+1 Jan 1970 00:00:00 +0000").is_none());
+        assert_eq!(
+            parse_rfc2822_date("1 Jan 1970 00:00:00 (comment) EST"),
+            Some(5 * 3600)
+        );
+        // Base64 canonical trailing bits and decoded-length parity.
+        assert!(base64_decode("QR==").is_none());
+        assert!(base64_decode("QQF=").is_none());
+        assert_eq!(base64_decoded_len("QQ="), None);
+        assert_eq!(base64_decoded_len("QQQQ="), None);
+        assert_eq!(base64_decoded_len("QR=="), None);
+        assert_eq!(base64_decoded_len("QQ=="), Some(1));
+        // Address list honours escaped quotes; unterminated quote/comment yields nothing trusted.
+        let list = parse_address_list(r#""Chen, \"Maya\"" <maya@example.com>, sam@example.com"#);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(parse_address_list("\"Maya <maya@example.com>").is_empty());
+        assert!(parse_address_list("(unterminated Maya <maya@example.com>").is_empty());
+    }
+
+    #[test]
+    fn proof101_mail_canonical_extended_format_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{fffc}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+        ] {
+            assert!(is_invisible_format(c), "U+{:04X}", c as u32);
+            assert_eq!(sanitize_display_text(&format!("a{c}b"), 100), "ab");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_invisible_format(c), "{c:?}");
+            assert_eq!(sanitize_display_text(&format!("a{c}b"), 80), "ab");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief0025_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_header_block_exact_grammar() {
+        // Leading folding whitespace with no previous header, and
+        // whitespace before the colon, are not header lines another
+        // reader would agree on: the block is body, not metadata.
+        let (headers, body) = parse_headers(" Subject: spoofed\r\n\r\nreal body");
+        assert!(headers.is_empty(), "{headers:?}");
+        assert!(body.contains("spoofed"), "{body:?}");
+        let (headers, _) = parse_headers("Subject : spoofed\r\nFrom: a@example.com\r\n\r\nbody");
+        assert!(headers.is_empty(), "{headers:?}");
+        // Only SP/TAB is folding/field whitespace: a NBSP value
+        // prefix is data, never trim-repaired away.
+        let (headers, _) = parse_headers("Subject:\u{a0}hello\r\n\r\nbody");
+        assert_eq!(headers[0].value, "\u{a0}hello");
+        let (headers, _) = parse_headers("Subject: hello\r\n\t world \r\n\r\nbody");
+        assert_eq!(headers[0].value, "hello world");
+    }
+
+    #[test]
+    fn chief0025_base64_and_qp_exact_whitespace() {
+        for bad in ["Q\u{a0}Q==", "QQ==\u{2028}", "Q\u{c}Q==", "Q\u{b}Q=="] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+            assert_eq!(base64_decoded_len(bad), None, "{bad:?}");
+        }
+        assert_eq!(base64_decode("Q Q==\r\n").unwrap(), b"A".to_vec());
+        // A soft break eats exactly one CRLF/LF, never the blank
+        // line after it or a bare CR.
+        assert_eq!(decode_quoted_printable("a=\n\nb", false), b"a\nb".to_vec());
+        assert_eq!(
+            decode_quoted_printable("a=\r\n\r\nb", false),
+            b"a\r\nb".to_vec()
+        );
+        assert_eq!(decode_quoted_printable("a=\rb", false), b"a=\rb".to_vec());
+        assert_eq!(decode_quoted_printable("a=\r\nb", false), b"ab".to_vec());
+    }
+
+    #[test]
+    fn chief0025_date_year_and_separators() {
+        // Four-digit years are literal: 0099 is not 1999, and
+        // year 0000 is not silently remapped to 2000.
+        assert_eq!(
+            parse_rfc2822_date("1 Jan 0099 00:00:00 +0000"),
+            Some(days_from_civil(99, 1, 1) * 86_400)
+        );
+        assert!(parse_rfc2822_date("1 Jan 0000 00:00:00 +0000").is_none());
+        assert_eq!(parse_rfc2822_date("Thu, 1 Jan 70 00:00:00 +0000"), Some(0));
+        // NBSP is not date FWS and a comma belongs only after
+        // the weekday.
+        assert!(parse_rfc2822_date("1\u{a0}Jan 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("1 Jan, 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("Thu 1 Jan 1970 00:00:00 +0000").is_none());
+    }
+
+    #[test]
+    fn chief0025_encoded_word_and_address_exact() {
+        // NBSP between encoded-words is preserved text, not the
+        // linear whitespace RFC 2047 lets a reader drop.
+        assert_eq!(
+            decode_header_value("=?utf-8?Q?a?=\u{a0}=?utf-8?Q?b?="),
+            "a\u{a0}b"
+        );
+        assert_eq!(decode_header_value("=?utf-8?Q?a?= =?utf-8?Q?b?="), "ab");
+        // Malformed Q payloads stay literal instead of decoding
+        // around a bad escape / a raw '?'.
+        assert!(decode_header_value("=?utf-8?Q?a=ZZb?=").contains("=?"));
+        assert!(decode_header_value("=?utf-8?Q?a?b?=").contains("=?"));
+        assert!(decode_header_value("=?utf-8?Q??=").contains("=?"));
+        // Unicode-whitespace padding is not trim-repaired into
+        // a valid mailbox.
+        assert!(!is_valid_email("\u{a0}maya@example.com"));
+        assert!(!is_valid_email("maya@example.com\u{a0}"));
+        assert!(Address::parse("Maya <\u{a0}maya@example.com>").is_none());
+        assert!(Address::parse("\u{a0}maya@example.com").is_none());
+        // Multibyte junk where an IMAP keyword prefix is
+        // expected refuses instead of slicing mid-char.
+        assert!(parse_quota_response("\u{fffd}\u{fffd}\u{fffd} QUOTA").is_none());
+        assert!(crate::quota::parse_quotaroot_response(
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd} QUOTAROOT"
+        )
+        .is_none());
     }
 }

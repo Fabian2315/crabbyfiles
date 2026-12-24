@@ -30,7 +30,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("addons {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("addons {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -46,9 +49,12 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
 
 fn valid_id(text: &str, what: &str) -> Result<(), String> {
     valid_text(text, what, 120)?;
-    if !text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    if text.starts_with('.')
+        || text.ends_with('.')
+        || text.contains("..")
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(format!(
             "addons {what} {text:?} wants letters, digits, '-', '_' or '.'; refusing"
@@ -72,6 +78,14 @@ pub fn version_at_least(have: &str, want: &str) -> Result<bool, String> {
         parts
             .iter()
             .map(|p| {
+                // Canonical dotted numbers only: "+1" and "01"
+                // are second spellings of one version.
+                if p.is_empty()
+                    || !p.bytes().all(|b| b.is_ascii_digit())
+                    || (p.len() > 1 && p.starts_with('0'))
+                {
+                    return Err(format!("version {v:?} wants dotted numbers; refusing"));
+                }
                 p.parse::<u64>()
                     .map_err(|_| format!("version {v:?} wants dotted numbers; refusing"))
             })
@@ -100,7 +114,7 @@ pub enum AddonKind {
 
 impl AddonKind {
     pub fn parse(text: &str) -> Result<AddonKind, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "dlc" => Ok(AddonKind::Dlc),
             "content-pack" => Ok(AddonKind::ContentPack),
             "season-pass" => Ok(AddonKind::SeasonPass),
@@ -131,7 +145,7 @@ pub enum AddonState {
 
 impl AddonState {
     pub fn parse(text: &str) -> Result<AddonState, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "listed" => Ok(AddonState::Listed),
             "unlisted" => Ok(AddonState::Unlisted),
             "retired" => Ok(AddonState::Retired),
@@ -190,16 +204,14 @@ impl Addon {
             ));
         }
         let addon = Addon {
-            id: parts[0].trim().to_string(),
-            app_id: parts[1].trim().to_string(),
-            title: parts[2].trim().to_string(),
+            id: parts[0].to_string(),
+            app_id: parts[1].to_string(),
+            title: parts[2].to_string(),
             kind: AddonKind::parse(parts[3])?,
-            price_cents: parts[4]
-                .trim()
-                .parse()
-                .map_err(|_| format!("addon price wants cents, got {:?}", parts[4]))?,
-            currency: parts[5].trim().to_string(),
-            requires_version: parts[6].trim().to_string(),
+            price_cents: crate::parse_canonical_u64(parts[4])
+                .ok_or_else(|| format!("addon price wants canonical cents, got {:?}", parts[4]))?,
+            currency: parts[5].to_string(),
+            requires_version: parts[6].to_string(),
             state: AddonState::parse(parts[7])?,
         };
         addon.validate()?;
@@ -228,7 +240,7 @@ pub enum OwnershipState {
 
 impl OwnershipState {
     pub fn parse(text: &str) -> Result<OwnershipState, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "owned" => Ok(OwnershipState::Owned),
             "wishlist" => Ok(OwnershipState::Wishlist),
             "refunded" => Ok(OwnershipState::Refunded),
@@ -585,26 +597,43 @@ impl AddonsBook {
                 if parts.len() != 8 {
                     return Err(format!("addons record {line:?} is malformed"));
                 }
+                // Canonical spellings only, as encode emits:
+                // the lenient spec parsers (trim/case-fold) must
+                // not let a hand-edited file load as a record
+                // encode() would never write.
+                let kind = AddonKind::parse(parts[3])?;
+                let state = AddonState::parse(parts[7])?;
+                let price_cents: u64 = parts[4]
+                    .parse()
+                    .map_err(|_| "addons price is malformed".to_string())?;
+                if kind.key() != parts[3]
+                    || state.key() != parts[7]
+                    || price_cents.to_string() != parts[4]
+                {
+                    return Err(format!("addons record {line:?} is not canonical"));
+                }
                 book.record_addon(Addon {
                     id: unesc(parts[0])?,
                     app_id: unesc(parts[1])?,
                     title: unesc(parts[2])?,
-                    kind: AddonKind::parse(parts[3])?,
-                    price_cents: parts[4]
-                        .parse()
-                        .map_err(|_| "addons price is malformed".to_string())?,
+                    kind,
+                    price_cents,
                     currency: parts[5].to_string(),
                     requires_version: parts[6].to_string(),
-                    state: AddonState::parse(parts[7])?,
+                    state,
                 })?;
             } else if let Some(rest) = line.strip_prefix("ownership: ") {
                 let parts: Vec<&str> = rest.split('|').collect();
                 if parts.len() != 2 {
                     return Err(format!("addons record {line:?} is malformed"));
                 }
+                let state = OwnershipState::parse(parts[1])?;
+                if state.key() != parts[1] {
+                    return Err(format!("addons record {line:?} is not canonical"));
+                }
                 book.ownership.push(Ownership {
                     addon_id: unesc(parts[0])?,
-                    state: OwnershipState::parse(parts[1])?,
+                    state,
                 });
             } else {
                 return Err(format!("addons file has an unknown record {line:?}"));
@@ -624,27 +653,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of addons file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in addons file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in addons file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "addons file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 
 pub fn addons_path(dir: &Path) -> PathBuf {
@@ -770,6 +779,33 @@ mod tests {
             .unwrap();
         let dup = book.addons[0].clone();
         assert!(book.record_addon(dup).is_err());
+    }
+
+    #[test]
+    fn proof51_decode_and_version_are_canonical() {
+        let book = AddonsBook::demo();
+        let text = book.encode();
+        // Non-canonical spellings encode() never emits must not
+        // load as the same record: padded/upper-case enums,
+        // signed or zero-padded price, non-canonical version.
+        for bad in [
+            text.replacen("|dlc|", "|DLC|", 1),
+            text.replacen("|1499|", "|+01499|", 1),
+            text.replacen("|1.2|listed", "|01.2|listed", 1),
+            text.replacen("|listed\n", "| listed \n", 1),
+        ] {
+            assert!(AddonsBook::decode(&bad).is_err(), "{bad}");
+        }
+        assert!(version_at_least("01.2", "1.2").is_err());
+        assert!(version_at_least("+1.2", "1.2").is_err());
+        assert!(version_at_least("1.2", "1.02").is_err());
+        // Format chars in a title spoof the displayed name.
+        let mut spoofed = book.clone();
+        spoofed.addons[0].title = "Ember\u{202e}Deep".into();
+        assert!(spoofed.validate().is_err());
+        // A dot-only id is a path component, not an identity.
+        assert!(Addon::parse_spec("..|com.example.app|T|dlc|1|USD|1.0|listed").is_err());
+        assert!(Addon::parse_spec("a..b|com.example.app|T|dlc|1|USD|1.0|listed").is_err());
     }
 
     #[test]

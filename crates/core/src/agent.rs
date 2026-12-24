@@ -310,9 +310,14 @@ pub enum AgentRequest {
     BatchRenamePlan { renames: Vec<(PathBuf, String)> },
     /// Create one directory; its parent must exist.
     CreateDir { path: PathBuf },
-    /// Create a `SHA256SUMS` checksum manifest in a folder
-    /// (Leap-8): bounded recursive SHA-256 of every regular
-    /// file, GNU `sha256sum` format. A bounded write, gated
+    /// Create a checksum manifest in a folder (Leap-8):
+    /// bounded recursive hashing of every regular file with
+    /// `algorithm` (SHA-256 unless explicitly named; weak
+    /// algorithms only when named, and labelled weak in the
+    /// response), written under the algorithm's conventional
+    /// name (`SHA256SUMS`, `B2SUMS`, `MD5SUMS`,
+    /// `checksums.sfv`, ...) in GNU/SFV format. A bounded
+    /// write, gated
     /// like the other mutations: the folder must be in a
     /// read-write root, an existing manifest is never
     /// overwritten, and a truncated (partial-coverage) build
@@ -320,7 +325,11 @@ pub enum AgentRequest {
     /// entries are excluded and counted as skipped, never
     /// hashed into the manifest. Undoable (the manifest is
     /// trashed, never permanently deleted).
-    ChecksumCreate { path: PathBuf, include_hidden: bool },
+    ChecksumCreate {
+        path: PathBuf,
+        include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
+    },
     /// Verify a folder against its checksum manifest
     /// (Leap-8, read-only). `path` is either the folder
     /// (conventional manifest name probed inside it) or the
@@ -462,6 +471,14 @@ pub enum AgentRequest {
     /// dates, mode, link state, embedded-tag format/fields.
     /// Credential-named paths are refused like reads.
     Properties { path: PathBuf },
+    /// Read-only folder customization for one folder inside
+    /// the grant (Windows `desktop.ini` + KDE `.directory`
+    /// merged, `crate::folder_custom`): display name/tooltip
+    /// (resource references reported, never resolved), icon
+    /// reference classified without loading it, folder type
+    /// and flags, parse diagnostics. Symlinked customization
+    /// files are refused, never followed.
+    FolderCustomization { path: PathBuf },
     /// Read-only preview-handler document for one file:
     /// handler identity, capped lines/fields. The core
     /// handlers redact private-key material before lines
@@ -566,6 +583,7 @@ impl AgentRequest {
             AgentRequest::IndexStatus { .. } => "index_status",
             AgentRequest::SavedSearches { .. } => "saved_searches",
             AgentRequest::Properties { .. } => "properties",
+            AgentRequest::FolderCustomization { .. } => "folder_customization",
             AgentRequest::Preview { .. } => "preview",
             AgentRequest::TrashStatus { .. } => "trash_status",
             AgentRequest::DropPlan { .. } => "drop_plan",
@@ -600,6 +618,7 @@ impl AgentRequest {
                 | AgentRequest::IndexStatus { .. }
                 | AgentRequest::SavedSearches { .. }
                 | AgentRequest::Properties { .. }
+                | AgentRequest::FolderCustomization { .. }
                 | AgentRequest::Preview { .. }
                 | AgentRequest::TrashStatus { .. }
                 | AgentRequest::DropPlan { .. }
@@ -630,6 +649,7 @@ impl AgentRequest {
             | AgentRequest::IndexStatus { path }
             | AgentRequest::SavedSearches { path }
             | AgentRequest::Properties { path }
+            | AgentRequest::FolderCustomization { path }
             | AgentRequest::Preview { path, .. }
             | AgentRequest::TrashStatus { path, .. }
             | AgentRequest::NameAudit { path, .. }
@@ -814,8 +834,11 @@ pub enum AgentResponse {
     ChecksumCreated {
         /// Folder the manifest covers.
         root: PathBuf,
-        /// Manifest file written (`<root>/SHA256SUMS`).
+        /// Manifest file written (the algorithm's conventional
+        /// name under `root`, e.g. `<root>/SHA256SUMS`).
         manifest: PathBuf,
+        /// Algorithm every entry was hashed with.
+        algorithm: crate::checksum::ChecksumAlg,
         /// Files hashed into the manifest.
         entries: usize,
         /// Entries left out (symlink/hidden/sensitive/denied/...).
@@ -839,6 +862,10 @@ pub enum AgentResponse {
         /// True only when every entry verified and the
         /// manifest was non-empty.
         clean: bool,
+        /// Entries that verified OK under a weak algorithm
+        /// (SHA-1/MD5/CRC-32). `weak_ok == ok` means the clean
+        /// result proves only accidental-corruption detection.
+        weak_ok: usize,
         failures: Vec<String>,
     },
     /// Outcome of `DuplicatesFind` (read-only plan preview).
@@ -980,6 +1007,12 @@ pub enum AgentResponse {
         tag_format: String,
         tags: Vec<(String, String)>,
     },
+    /// Outcome of `FolderCustomization` (read-only merged
+    /// `desktop.ini`/`.directory` model).
+    FolderCustomization {
+        path: PathBuf,
+        customization: crate::folder_custom::FolderCustomization,
+    },
     /// Outcome of `Preview` (read-only, capped lines).
     Preview {
         path: PathBuf,
@@ -1022,6 +1055,10 @@ pub enum AgentResponse {
         failures: usize,
         truncated: bool,
         case_collisions: usize,
+        normalization_collisions: usize,
+        /// Entries with percent-escaped non-UTF-8 names,
+        /// compared byte-exactly (chief1511).
+        non_utf8_entries: usize,
     },
     /// Outcome of `SyncPlan` (read-only dry run).
     SyncPlan {
@@ -1118,6 +1155,7 @@ enum Record {
         root: PathBuf,
         manifest: PathBuf,
         include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
     },
     Trash {
         original: PathBuf,
@@ -1196,6 +1234,7 @@ enum Validated {
         root: PathBuf,
         manifest: PathBuf,
         include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
     },
     ChecksumVerify {
         root: PathBuf,
@@ -1248,6 +1287,9 @@ enum Validated {
         path: PathBuf,
     },
     Properties {
+        path: PathBuf,
+    },
+    FolderCustomization {
         path: PathBuf,
     },
     Preview {
@@ -1344,11 +1386,18 @@ impl Validated {
                 root,
                 manifest,
                 include_hidden,
+                algorithm,
             } => (
                 format!(
-                    "Create checksum manifest {} covering {}{} (never overwrites)",
+                    "Create {} checksum manifest {} covering {}{}{} (never overwrites)",
+                    algorithm.label(),
                     manifest.display(),
                     root.display(),
+                    if algorithm.is_weak() {
+                        " (weak algorithm: corruption check only, not authenticity)"
+                    } else {
+                        ""
+                    },
                     if *include_hidden {
                         ", hidden files included"
                     } else {
@@ -1440,6 +1489,13 @@ impl Validated {
             ),
             Validated::Properties { path } => (
                 format!("Report properties of {} (read-only)", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::FolderCustomization { path } => (
+                format!(
+                    "Report folder customization of {} (read-only)",
+                    path.display()
+                ),
                 vec![path.clone()],
             ),
             Validated::Preview { path, max_lines } => (
@@ -2468,7 +2524,7 @@ impl Agent {
                     });
                 }
                 let parsed = parse_query(query);
-                if !parsed.content_phrases().is_empty() && !self.policy.allow_content_search {
+                if parsed.has_content_terms() && !self.policy.allow_content_search {
                     return Err(AgentError::PermissionDenied {
                         reason: "content search is not granted".to_string(),
                     });
@@ -2656,6 +2712,7 @@ impl Agent {
             AgentRequest::ChecksumCreate {
                 path,
                 include_hidden,
+                algorithm,
             } => {
                 // Bounded write: the folder itself must be in a
                 // read-write root (a read-only folder can be
@@ -2669,7 +2726,7 @@ impl Agent {
                         reason: format!("not a directory: {}", root.display()),
                     });
                 }
-                let manifest = root.join(crate::checksum::MANIFEST_NAME);
+                let manifest = root.join(algorithm.manifest_name());
                 self.require(&manifest, Access::ReadWrite)?;
                 self.check_not_sensitive(&manifest)?;
                 if fs::symlink_metadata(&manifest).is_ok() {
@@ -2682,6 +2739,7 @@ impl Agent {
                     root,
                     manifest,
                     include_hidden: *include_hidden,
+                    algorithm: *algorithm,
                 })
             }
             AgentRequest::ChecksumVerify { path } => {
@@ -2946,6 +3004,16 @@ impl Agent {
                 self.check_not_sensitive(&path)?;
                 Ok(Validated::Properties { path })
             }
+            AgentRequest::FolderCustomization { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", path.display()),
+                    });
+                }
+                Ok(Validated::FolderCustomization { path })
+            }
             AgentRequest::Preview { path, max_lines } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
                 self.check_not_sensitive(&path)?;
@@ -3177,8 +3245,17 @@ impl Agent {
     /// credential-named: such entries are excluded from agent
     /// compare/sync/name-audit results and only counted.
     fn rel_is_sensitive(rel: &str) -> bool {
-        rel.split('/')
-            .any(|part| crabby_agent_types::is_sensitive_file_name(part))
+        // Judge the decoded name (chief1511): a credential file
+        // with a non-UTF-8 suffix must not slip the exclusion
+        // behind its percent-escaped spelling.
+        match crate::folder_compare::decode_compare_rel(rel) {
+            Some(decoded) => decoded.components().any(|part| {
+                crabby_agent_types::is_sensitive_file_name(&part.as_os_str().to_string_lossy())
+            }),
+            None => rel
+                .split('/')
+                .any(|part| crabby_agent_types::is_sensitive_file_name(part)),
+        }
     }
 
     fn compare_report(
@@ -3245,6 +3322,8 @@ impl Agent {
             failures: report.total_failures as usize,
             truncated: report.truncated || report.cancelled,
             case_collisions: report.case_collisions.len(),
+            normalization_collisions: report.normalization_collisions.len(),
+            non_utf8_entries: report.non_utf8_entries,
         })
     }
 
@@ -3646,6 +3725,13 @@ impl Agent {
                     tags,
                 })
             }
+            Validated::FolderCustomization { path } => {
+                let customization = crate::folder_custom::read_folder_customization(&path)?;
+                Ok(AgentResponse::FolderCustomization {
+                    path,
+                    customization,
+                })
+            }
             Validated::Preview { path, max_lines } => {
                 let doc =
                     crate::preview::preview_document_file(&path, max_lines).ok_or_else(|| {
@@ -3719,6 +3805,21 @@ impl Agent {
                 dest,
                 conflict,
             } => {
+                // Agent contract is per-item: Fail/Skip see any
+                // existing destination (folder included) as a
+                // conflict/skip, even though ops copy merges
+                // folder-into-folder for the host UI.
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    match conflict {
+                        AgentConflict::Fail => {
+                            return Err(OpError::Conflict(dest.clone()).into());
+                        }
+                        AgentConflict::Skip => {
+                            return Ok(AgentResponse::Copied { src, dest: None });
+                        }
+                        AgentConflict::Rename => {}
+                    }
+                }
                 let actual = copy_path(&src, &dest, conflict.to_ops(), &cancel, &mut |_| {})?;
                 if let Some(actual) = &actual {
                     self.push_record(Record::Copy {
@@ -3777,12 +3878,15 @@ impl Agent {
                 root,
                 manifest,
                 include_hidden,
+                algorithm,
             } => {
-                let response = self.run_checksum_create(&root, &manifest, include_hidden)?;
+                let response =
+                    self.run_checksum_create(&root, &manifest, include_hidden, algorithm)?;
                 self.push_record(Record::ChecksumCreate {
                     root,
                     manifest,
                     include_hidden,
+                    algorithm,
                 });
                 Ok(response)
             }
@@ -3940,6 +4044,7 @@ impl Agent {
         root: &Path,
         manifest: &Path,
         include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
     ) -> AgentResult<AgentResponse> {
         let build = crate::checksum::build_manifest(
             root,
@@ -3950,6 +4055,11 @@ impl Agent {
                 include_hidden,
                 max_file_bytes: Some(self.policy.max_copy_bytes),
                 exclude: Some(manifest.to_path_buf()),
+                algorithm,
+                // Sibling root manifests excluded like the GUI
+                // create path; they surface in skipped_by_tag
+                // as `checksum-manifest`.
+                exclude_root_manifests: true,
                 ..crate::checksum::ManifestOptions::default()
             },
             &AtomicBool::new(false),
@@ -4007,6 +4117,7 @@ impl Agent {
             Ok(()) => Ok(AgentResponse::ChecksumCreated {
                 root: root.to_path_buf(),
                 manifest: manifest.to_path_buf(),
+                algorithm,
                 entries: entries.len(),
                 skipped,
                 skipped_by_tag,
@@ -4037,7 +4148,10 @@ impl Agent {
                 manifest.display()
             ),
         })?;
-        let parse = crate::checksum::parse_manifest(&text);
+        let parse = crate::checksum::parse_manifest_named(
+            &text,
+            manifest.file_name().and_then(|n| n.to_str()),
+        );
         if parse.entries.len() > self.policy.max_search_visited {
             return Err(AgentError::LimitExceeded {
                 reason: format!(
@@ -4091,6 +4205,7 @@ impl Agent {
             failed,
             parse_errors: parse.errors.len(),
             clean: failed == 0 && ok > 0 && !report.cancelled,
+            weak_ok: report.weak_ok_count(),
             failures,
         })
     }
@@ -5055,6 +5170,7 @@ impl Agent {
     ) -> AgentResult<AgentResponse> {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
+        let negated_phrases = query.negated_content_phrases();
         let mut entries = Vec::new();
         let mut visited = 0usize;
         let mut truncated = false;
@@ -5129,18 +5245,36 @@ impl Agent {
                         .unwrap_or(0),
                     extension: path
                         .extension()
-                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .map(|e| e.to_string_lossy().to_lowercase())
                         .unwrap_or_default(),
                 };
                 if !query.matches(&index_entry) {
                     continue;
                 }
-                if !phrases.is_empty()
-                    && (is_real_dir
-                        || !read_text_file(&path, MAX_CONTENT_BYTES)
-                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
-                {
-                    continue;
+                if !phrases.is_empty() || !negated_phrases.is_empty() {
+                    // Folders fail positive content, pass negated.
+                    if is_real_dir {
+                        if !phrases.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        let text = read_text_file(&path, MAX_CONTENT_BYTES);
+                        if !phrases.is_empty()
+                            && !text
+                                .as_deref()
+                                .is_some_and(|t| text_matches_phrases(t, &phrases))
+                        {
+                            continue;
+                        }
+                        if let Some(t) = text.as_deref() {
+                            if negated_phrases
+                                .iter()
+                                .any(|phrase| text_matches_phrases(t, &[phrase]))
+                            {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if entries.len() >= limit {
                     truncated = true;
@@ -5279,13 +5413,14 @@ impl Agent {
                 root,
                 manifest,
                 include_hidden,
+                algorithm,
             } => {
                 // Redo rebuilds the manifest from the current
                 // tree; create_new still refuses to overwrite
                 // anything that appeared since the undo.
                 let root = self.resolve_existing(root, Access::ReadWrite)?;
                 self.recheck_writable(manifest)?;
-                self.run_checksum_create(&root, manifest, *include_hidden)?;
+                self.run_checksum_create(&root, manifest, *include_hidden, *algorithm)?;
             }
             Record::Trash { original, trashed } => {
                 self.recheck_writable(original)?;
@@ -7184,6 +7319,48 @@ mod tests {
     }
 
     #[test]
+    fn chief0511_folder_customization_is_read_only() {
+        let f = fixture("agent-folder-custom");
+        fs::write(
+            f.root.join("desktop.ini"),
+            "[.ShellClassInfo]\nLocalizedResourceName=Family\nIconResource=icons\\family.ico,0\n",
+        )
+        .unwrap();
+        let policy = AgentPolicy::read_only(&f.root);
+        let mut agent = Agent::new("test-agent", policy, &f.trash).unwrap();
+        let request = AgentRequest::FolderCustomization {
+            path: f.root.clone(),
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "folder_customization");
+        match agent.execute(request).unwrap() {
+            AgentResponse::FolderCustomization { customization, .. } => {
+                assert_eq!(
+                    customization.display_name.as_ref().unwrap().plain(),
+                    Some("Family")
+                );
+                assert_eq!(
+                    customization.icon.as_ref().unwrap().kind,
+                    crate::folder_custom::IconKind::RelativeFile
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Outside the grant and non-directories are refused.
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.outside.clone(),
+            })
+            .is_err());
+        fs::write(f.root.join("plain.txt"), b"x").unwrap();
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.root.join("plain.txt"),
+            })
+            .is_err());
+    }
+
+    #[test]
     fn cleanup_plan_is_read_only_and_policy_filtered() {
         use crate::cleanup::CleanupCategory;
         let f = fixture("agent-cleanup");
@@ -7321,6 +7498,7 @@ mod tests {
         assert!(AgentRequest::ChecksumCreate {
             path: f.root.clone(),
             include_hidden: false,
+            algorithm: crate::checksum::ChecksumAlg::Sha256,
         }
         .is_mutation());
         assert!(!AgentRequest::ChecksumVerify {
@@ -7332,6 +7510,7 @@ mod tests {
             .plan(&AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             })
             .unwrap();
         assert!(plan.mutates && plan.requires_confirmation);
@@ -7344,6 +7523,7 @@ mod tests {
             .execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             })
             .unwrap()
         {
@@ -7370,6 +7550,7 @@ mod tests {
             agent.execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             }),
             Err(AgentError::Conflict { .. })
         ));
@@ -7416,6 +7597,163 @@ mod tests {
     }
 
     #[test]
+    fn chief1111_checksum_create_algorithm_choice() {
+        use crate::checksum::ChecksumAlg;
+        let f = fixture("agent-checksum-alg");
+        fs::write(f.root.join("a.txt"), b"alpha").unwrap();
+        let mut agent = rw_agent(&f);
+        // BLAKE2s-256: plan names B2SSUMS, create writes it,
+        // folder verify discovers and verifies it (64-hex lines
+        // read as BLAKE2s by manifest name, not SHA-256).
+        let plan = agent
+            .plan(&AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Blake2s256,
+            })
+            .unwrap();
+        assert!(plan.description.contains("B2SSUMS"), "{}", plan.description);
+        assert!(
+            plan.description.contains("BLAKE2s-256"),
+            "{}",
+            plan.description
+        );
+        match agent
+            .execute(AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Blake2s256,
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumCreated {
+                manifest,
+                algorithm,
+                entries,
+                ..
+            } => {
+                assert_eq!(manifest, f.root.join("B2SSUMS"));
+                assert_eq!(algorithm, ChecksumAlg::Blake2s256);
+                assert_eq!(entries, 1);
+            }
+            other => panic!("expected ChecksumCreated, got {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.clone(),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                manifest,
+                ok,
+                clean,
+                weak_ok,
+                ..
+            } => {
+                assert_eq!(manifest, f.root.join("B2SSUMS"));
+                assert_eq!((ok, clean, weak_ok), (1, true, 0));
+            }
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+        // Undo trashes B2SSUMS; redo rebuilds the same algorithm
+        // under the same name (not a SHA256SUMS).
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(!f.root.join("B2SSUMS").exists());
+        agent.execute(AgentRequest::Redo).unwrap();
+        assert!(f.root.join("B2SSUMS").exists());
+        assert!(!f.root.join("SHA256SUMS").exists());
+        // A different algorithm's manifest does not conflict
+        // with the existing B2SSUMS; the same one does.
+        let plan = agent
+            .plan(&AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Md5,
+            })
+            .unwrap();
+        assert!(plan.description.contains("MD5SUMS"), "{}", plan.description);
+        assert!(
+            plan.description.contains("weak"),
+            "weak create must be labelled: {}",
+            plan.description
+        );
+        match agent
+            .execute(AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Md5,
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumCreated {
+                manifest,
+                algorithm,
+                ..
+            } => {
+                assert_eq!(manifest, f.root.join("MD5SUMS"));
+                assert_eq!(algorithm, ChecksumAlg::Md5);
+                assert!(algorithm.is_weak());
+            }
+            other => panic!("expected ChecksumCreated, got {other:?}"),
+        }
+        assert!(matches!(
+            agent.execute(AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Md5,
+            }),
+            Err(AgentError::Conflict { .. })
+        ));
+    }
+
+    #[test]
+    fn checksum_verify_legacy_manifest_reports_weak_ok() {
+        let f = fixture("agent-checksum-legacy");
+        fs::write(f.root.join("a.txt"), b"abc").unwrap();
+        // MD5SUMS in the folder: folder verify finds it (no
+        // SHA256SUMS present) and reports the clean as weak.
+        fs::write(
+            f.root.join("MD5SUMS"),
+            "900150983cd24fb0d6963f7d28e17f72 *a.txt\n",
+        )
+        .unwrap();
+        let mut agent = rw_agent(&f);
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.clone(),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok,
+                failed,
+                clean,
+                weak_ok,
+                ..
+            } => assert_eq!((ok, failed, clean, weak_ok), (1, 0, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+        // Bare-digest sidecar by manifest path.
+        fs::write(
+            f.root.join("a.txt.md5"),
+            "900150983cd24fb0d6963f7d28e17f72\n",
+        )
+        .unwrap();
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.join("a.txt.md5"),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok, clean, weak_ok, ..
+            } => assert_eq!((ok, clean, weak_ok), (1, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn checksum_policy_gates() {
         let f = fixture("agent-checksum-policy");
         fs::write(f.root.join("a.txt"), b"alpha").unwrap();
@@ -7427,6 +7765,7 @@ mod tests {
             ro.execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: true,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             }),
             Err(AgentError::PermissionDenied { .. })
         ));
@@ -7443,6 +7782,7 @@ mod tests {
             .execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: true,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             })
             .unwrap()
         {
@@ -7502,6 +7842,7 @@ mod tests {
             agent.execute(AgentRequest::ChecksumCreate {
                 path: f.outside.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             }),
             Err(AgentError::OutsideRoot { .. })
         ));

@@ -301,8 +301,36 @@ Honest limits / not yet:
   pre-Leap-24 reader fails closed on the unknown record kind.
   Bundle GUI wired in Leap-25 (above).
   Snapshot folders are plain; encryption is the `.crabenc`
-  export layer only (PBKDF2-HMAC-SHA256, not memory-hard;
-  no recovery key).
+  export layer only (PBKDF2-HMAC-SHA256, not memory-hard).
+  v1 is password-only with no recovery key or rotation; the
+  v2 envelope format (`src/envelope.rs`) adds a per-envelope
+  data key, password + optional recovery-key slots, re-wrap
+  password rotation, DEK reseal, and authenticated snapshot
+  metadata cross-checked on bundle import. Leap-49 wires the
+  whole user surface (`src/envelope_cli.rs`): CLI
+  `--envelope-seal` / `--envelope-seal-snapshot` /
+  `--envelope-open` (v2 by password or recovery key, v1 by
+  password) / `--envelope-open-snapshot` (bundle trust flags
+  honoured, metadata cross-checked before import) /
+  `--envelope-inspect` (v1+v2 header only) /
+  `--envelope-verify` / `--envelope-rotate-password` /
+  `--envelope-recovery-add` / `--envelope-recovery-remove` /
+  `--envelope-reseal` (keep or regenerate the recovery key)
+  / `--envelope-migrate` (v1 to v2, in place or to a new
+  file, optional new password and recovery slot; a wrong
+  password leaves the v1 file untouched). Credentials come
+  only from `--password-env`/`--password-file` (and
+  `--new-password-*` / `--recovery-key-*`) — never argv, so
+  they stay out of process lists and shell history — and are
+  never printed or logged; a generated recovery key prints
+  exactly once with its fingerprint. Outputs refuse to
+  overwrite. The agent facade gains the credential-free
+  read `envelope_inspect` (bus registration and a GUI
+  envelope dialog remain owed; no credential ever passes
+  through the facade). Metadata is authenticated but
+  readable without a credential, and stripping the recovery
+  slot is possible for anyone who can rewrite the file
+  (availability damage only).
 - **Cross-job shared store (Leap-20).** Dedup was per job;
   `src/shared_store.rs` now also executes the migration its
   planner describes: CLI `--shared-store-plan <dir>
@@ -411,11 +439,21 @@ Honest limits / not yet:
 
 - Leap-34 recovery kit is a plan/printable summary only:
   it identifies a backup by key fingerprint and records
-  an escrow choice, but no escrow service is contacted,
-  split-share generation is not implemented, and the GUI
-  cannot do first recording (fingerprint entry is
-  CLI/agent so secret-shaped input stays out of the
-  window). Passphrase/key material is never handled here.
+  an escrow choice, but no escrow service is contacted
+  and the GUI cannot do first recording (fingerprint
+  entry is CLI/agent so secret-shaped input stays out of
+  the window). Split-share generation is implemented
+  (2026-12-22, `src/shamir.rs`): own pure-Rust Shamir
+  sharing over GF(256), printable `CRABSHARE1-<t>of<n>-`
+  shares bound by a random split id + checksum, CLI
+  `--recovery-shares-split/combine` + `--recovery-share-
+  inspect`, key only from env/file, shares/recovered key
+  print exactly once and are never stored. Honest limits:
+  no GUI split/combine ceremony, no agent-facade share
+  verb (by design), shares are bearer secrets (any t
+  holders reconstruct; lost/extra shares cannot be
+  revoked without re-splitting a rotated key), and no
+  real-holder/printing proof yet.
 
 - Leap-35 transfer windows record and assess a per-job
   bandwidth/schedule policy (throttle, allowed hours,
@@ -437,17 +475,33 @@ Honest limits / not yet:
   filesystem measurements.
 - Leap-37 job cloning/templates record reusable job
   shapes (sources, destination, schedule, retention,
-  exclusion count, 0600) with clone/instantiate plans,
-  but instantiating is a plan only: it creates no job,
-  writes no jobs file and runs no backup. Templates are
-  recorded beside one job, not shared across machines.
+  exclusion count, 0600) with clone/instantiate plans.
+  Materialization landed (chief lane 4, 2026-12-22):
+  `--template-instantiate-apply <template>=<job> --jobs
+  <path>` creates the real job in the jobs file, disabled,
+  with strict schedule/retention/path label parsing
+  (free-form retention text such as GFS shorthand and
+  relative/`~user` paths refuse by name; `~/...` expands
+  against `$HOME`), duplicate name/id refusal, and the
+  recorded exclusion count reported as not carried
+  (count only, no patterns). No backup runs; enabling is
+  a separate editor step. Templates are recorded beside
+  one job, not shared across machines; GUI instantiate
+  and agent-bus verbs remain open.
 - Leap-38 backup set export/import records portable JSON
   job definitions (0600 book) with strict validation and
-  a refuse/skip/rename conflict plan, but importing
-  records the set only: it creates no job, writes no jobs
-  file and runs no backup. Sets are recorded beside one
-  job; cross-machine transfer is the exported JSON text
-  itself (secrets excluded, secret fields refuse).
+  a refuse/skip/rename conflict plan; importing records
+  the set only. Materialization landed (chief lane 4,
+  2026-12-22): `--set-apply <name> --jobs <path>` creates
+  every job of a recorded set in the jobs file, disabled,
+  all-or-nothing under the conflict strategy (refuse /
+  skip / deterministic rename), with the same strict
+  label parsing as template instantiate and a malformed
+  existing jobs file never overwritten. No backup runs.
+  Sets are recorded beside one job; cross-machine
+  transfer is the exported JSON text itself (secrets
+  excluded, secret fields refuse); GUI apply and
+  agent-bus verbs remain open.
 
 - Leap-39 alternate-location restore remap and job
   dependency/order graph are recorded plans (0600 books
@@ -458,31 +512,60 @@ Honest limits / not yet:
   over recorded estimates). Real restore execution and
   scheduler enforcement remain owed.
 
-- Leap-40 job hooks and media rotation are recorded
-  plans (0600 books beside one job): hooks record
-  pre/post/on-failure program labels with env names only
-  (shell metacharacters and secret-shaped material
-  refuse) but nothing executes them and the daemon does
-  not run hooks yet; media rotation records pool facts
-  (capacity/state/last-used) and a next-media plan but
-  probes no drive and mounts/writes/ejects nothing.
-  Hook execution and media handling remain owed.
+- Leap-40 job hooks record pre/post/on-failure program
+  labels with env names only (0600 book beside one job;
+  shell metacharacters and secret-shaped material
+  refuse). Hook execution landed (chief lane 4,
+  2026-12-23): `--job-hooks <dir> --hook-run <phase>` and
+  agent `job_hooks_run` (control + confirmation) execute
+  that phase's enabled hooks in recorded order — no
+  shell (whitespace argv, quoted/backslash arguments
+  refuse), absolute program path required (no PATH
+  search), environment cleared except the recorded
+  env-name allowlist filled from the caller environment
+  (a missing named var refuses before spawn; values are
+  never stored) plus hook id/phase context, per-hook
+  timeout with kill, bounded sanitized stdout/stderr in
+  the report, abort stops the phase naming not-run hooks
+  and continue proceeds; CLI exits nonzero on any
+  failed/timed-out/refused hook. Honest limits: the
+  daemon/service does not yet run hooks automatically
+  around a backup, no GUI run surface, and real
+  Windows/macOS execution proof is owed. Media rotation
+  remains a recorded plan: pool facts
+  (capacity/state/last-used) and a next-media plan, but
+  it probes no drive and mounts/writes/ejects nothing;
+  media handling remains owed.
 
 - Leap-41 encryption audit is a recorded posture book
   (0600 beside one job): algorithm/key-age/coverage/
   verification facts with findings, score and a
   remediation plan. No key material is accepted or
   stored, no target is probed and nothing is
-  re-encrypted or rotated; enforcement and real
-  rotation remain owed daemon/service work.
+  re-encrypted or rotated by the audit itself; envelope
+  re-wrap rotation/reseal now exist as library calls
+  (`src/envelope.rs`), but audit-driven enforcement and
+  daemon/service rotation remain owed.
 
 - Leap-42 restore-point tagging/pinning and job
   priority/queue are recorded books (0600 beside one
   job): tags/pins with a retention plan and priorities/
-  weights/queue states with a run-order plan. No
-  snapshot is pinned, expired or deleted and no
-  scheduler is touched; backend pinning/expiry and
-  queue execution remain owed daemon/service work.
+  weights/queue states with a run-order plan.
+  Backend pinning landed (chief lane 4 NEXT-2,
+  2026-12-22): a pinned point naming a real snapshot id
+  is never pruned by `apply_retention` (pin wins over
+  keep-last/keep-days candidates, kept candidates named
+  in history), an unreadable/malformed/symlinked
+  restore-tags book refuses retention fail-closed, and
+  `--restore-tags <job-dir> --tags-pin <snapshot-id>` /
+  `--tags-unpin <snapshot-id>` (plus agent
+  `restore_tags_record` `pin:`/`unpin:`) pin/unpin a
+  real catalog snapshot with day/size derived from its
+  manifest (typo/non-snapshot ids refuse). Expiry of
+  unpinned points stays with the retention policy (no
+  new deletion path); recorded points naming no real
+  snapshot pin nothing. Queue execution and a GUI
+  pin/unpin surface remain owed.
 
 Leap-44 closed: job health scoring from recorded
 facts (success/failure days, 30-day outcomes,
@@ -508,4 +591,57 @@ only; daemon dispatch/enforcement and real
 desktop/email/webhook delivery remain open and
 nothing is sent.
 
-Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). No catalog is searched and nothing is restored; deriving match counts from real manifests remains open.
+Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). Refresh now derives match counts from real manifests (chief/1541-lane4): `--catalog-search <job-dir> --catalog-refresh` and agent `catalog_search_record` with spec `refresh` recompute every query against the job's snapshot manifests (files = matching file/symlink/empty-dir entries in the latest snapshot; snapshots = snapshots holding a match; jobs = this job's id/name; substring patterns, anchored glob when `*`/`?` present; snapshot/state updated, stale cleared, atomic, malformed manifest refuses). Manifests only: no file bytes are read and nothing is restored. GUI refresh button remains open. Cross-job catalog search
+landed (chief lane 4, 2026-12-22): `search_across_jobs`
+searches one pattern over every job's snapshot manifests
+(distinct job/path/kind matches, newest snapshot holding
+each, deleted-since marking for matches surviving only in
+older snapshots, exact totals with bounded hits, jobs with
+no snapshots named; duplicate job ids, spliced or malformed
+manifests refuse the whole search), wired as CLI
+`--catalog-search-all <pattern> [--jobs <path>]
+[--catalog-limit <n>]` and agent facade `catalog_search_all`
+(read-only, audited). Bus registration and a GUI cross-job
+search surface remain open; manifests only, no file bytes
+read, nothing restored.
+
+Leap-48 retention/restore-point integrity (chief lane 4,
+2026-12-21): GFS/simple retention future-snapshot and
+duplicate/empty-id keep-wins fixes with seeded naive-model
+tests, schedule next_after fail-closed on invalid values,
+partial-snapshot list/discard (lock-held, explicit only --
+no daemon auto-discard, mtime age gate is forgeable) and
+catalog-consistency reporting, prune executor duplicate-id/
+mismatch refusal, restore non-empty-target conflict naming,
+KeepBoth reserved-destination renames, and chunk/legacy
+hash-verified restore preflight (corrupt/missing refuses
+before any write). CLI/agent surfaces landed (chief lane 4,
+2026-12-22): `--partials <job-dir>` / `--catalog-check
+<job-dir>` / `--discard-partials <job-dir> [--min-age-secs
+<n>]` plus agent facade `partial_snapshots` /
+`catalog_check` (read) and `discard_partials` (control +
+confirmation + `can_prune`), over a validated job-directory
+shell (symlinked job/snapshots dirs and malformed ids
+refuse; bounded sanitized report rows with exact totals;
+nonzero exit when partials present, catalog unsound, or a
+discard is refused). GUI dialog and bus registration remain
+owed; real Windows/macOS proof remains owed.
+
+Interrupted-backup resume (chief lane 4, 2026-12-22):
+checkpoint journal (`checkpoint.txt`, 0600, batched fsync) in
+the `.partial-` directory records every fully-ingested file;
+the next run of the same job shape adopts the newest matching
+partial and completes it under the interrupted snapshot id,
+reusing checkpointed files only when the fresh scan SHA-256
+matches and all recorded chunks are present. Torn-tail
+tolerant, strict otherwise (canonical numbers, lowercase
+hashes, chunk lengths sum to size, duplicates refuse);
+foreign/corrupt/symlinked checkpoints are left untouched for
+list/discard. RunReport/CLI/history/partial-listing surfaces
+name the resume. Honest limits: cancel/ordinary errors still
+remove the partial (resume is for hard interruption); the scan
+still hashes every source, so resume saves the ingest re-read,
+not the scan; chunk presence is checked, chunk bytes are not
+re-hashed on reuse (verify hash-checks); GUI resume status and
+agent-bus resume fields are not wired yet; real
+Windows/macOS/power-loss proof owed.

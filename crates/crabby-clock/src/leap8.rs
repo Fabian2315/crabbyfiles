@@ -160,8 +160,9 @@ fn hebrew_month_name(year: i64, month: u32) -> Option<&'static str> {
 }
 
 fn hebrew_is_leap(year: i64) -> bool {
-    // 7 leap years in each 19-year Metonic cycle.
-    (7 * year + 1).rem_euclid(19) < 7
+    // 7 leap years in each 19-year Metonic cycle. Reduce
+    // first so huge years cannot overflow (proof round 3).
+    (7 * year.rem_euclid(19) + 1) % 19 < 7
 }
 
 /// Days from the Hebrew epoch to the molad-based start of
@@ -271,7 +272,7 @@ fn jalali_days_before_year(year: i64) -> i64 {
 
 fn islamic_is_leap(year: i64) -> bool {
     // 11 leap years in each 30-year tabular cycle.
-    (11 * year + 14).rem_euclid(30) < 11
+    (11 * year.rem_euclid(30) + 14) % 30 < 11
 }
 
 impl CalendarKind {
@@ -311,7 +312,10 @@ impl CalendarKind {
     }
 
     pub fn days_in_month(self, year: i64, month: u32) -> Option<u32> {
-        if month == 0 || month > self.months_in_year(year) {
+        // Out-of-range years are refused: the Hebrew length
+        // computation overflowed on huge years (proof
+        // round 3), and is_valid already bounds years so.
+        if !self.year_in_range(year) || month == 0 || month > self.months_in_year(year) {
             return None;
         }
         let len = match self {
@@ -583,6 +587,11 @@ impl CalendarKind {
     /// Convert a proleptic Gregorian date into this
     /// calendar. `None` before the calendar's year 1.
     pub fn from_gregorian(self, date: CivilDate) -> Option<CalendarDate> {
+        // A forged CivilDate must not read as 1970-01-01 via
+        // the to_days fallback (proof round 3).
+        if !date.is_valid() {
+            return None;
+        }
         self.from_days(date.to_days())
     }
 
@@ -665,6 +674,9 @@ impl MayanDate {
 /// Count epoch (11 August 3114 BC proleptic Gregorian
 /// under the GMT correlation).
 pub fn mayan_from_gregorian(date: CivilDate) -> Option<MayanDate> {
+    if !date.is_valid() {
+        return None;
+    }
     let total = MAYA_ANCHOR_TOTAL + (date.to_days() - MAYA_ANCHOR_DAYS);
     if total < 0 {
         return None;
@@ -924,7 +936,9 @@ pub fn cocoa_to_unix(cocoa_secs: f64) -> Option<i64> {
 
 /// Unix seconds to Cocoa/Core Data seconds.
 pub fn unix_to_cocoa(unix_secs: i64) -> f64 {
-    (unix_secs - COCOA_EPOCH_UNIX) as f64
+    // Float subtraction: i64 subtraction overflows at
+    // i64::MIN and wraps to the wrong sign.
+    unix_secs as f64 - COCOA_EPOCH_UNIX as f64
 }
 
 /// Excel 1900-system serial to Unix seconds. Serial 1 is
@@ -932,7 +946,9 @@ pub fn unix_to_cocoa(unix_secs: i64) -> f64 {
 /// Lotus 1-2-3 compatibility bug) is refused rather than
 /// mapped onto a real day, as are serials below 1.
 pub fn excel_1900_serial_to_unix(serial: f64) -> Option<i64> {
-    if !serial.is_finite() || !(1.0..=2_958_466.0).contains(&serial) {
+    // Exclusive cap: 2958466 is 10000-01-01, a day past
+    // Excel's maximum (proof round 13).
+    if !serial.is_finite() || !(1.0..2_958_466.0).contains(&serial) {
         return None;
     }
     if (60.0..61.0).contains(&serial) {
@@ -956,13 +972,16 @@ pub fn unix_to_excel_1900_serial(unix_secs: i64) -> Option<f64> {
     }
     // 1900-03-01 is 59 real days after 1900-01-01.
     let bug = if since >= 59 * 86_400 { 1.0 } else { 0.0 };
-    Some(since as f64 / 86_400.0 + 1.0 + bug)
+    let serial = since as f64 / 86_400.0 + 1.0 + bug;
+    // Never mint a serial the inverse refuses (proof 12),
+    // including the year-10000 serial (proof 13).
+    (serial < 2_958_466.0).then_some(serial)
 }
 
 /// Excel 1904-system serial to Unix seconds (serial 0 is
 /// 1904-01-01; no fictitious leap day in this system).
 pub fn excel_1904_serial_to_unix(serial: f64) -> Option<i64> {
-    if !serial.is_finite() || !(0.0..=2_957_004.0).contains(&serial) {
+    if !serial.is_finite() || !(0.0..2_957_004.0).contains(&serial) {
         return None;
     }
     Some(MAC_EPOCH_UNIX + (serial * 86_400.0).round() as i64)
@@ -974,7 +993,8 @@ pub fn unix_to_excel_1904_serial(unix_secs: i64) -> Option<f64> {
     if since < 0 {
         return None;
     }
-    Some(since as f64 / 86_400.0)
+    let serial = since as f64 / 86_400.0;
+    (serial < 2_957_004.0).then_some(serial)
 }
 
 /// OLE Automation date (days since 1899-12-30) to Unix
@@ -982,7 +1002,7 @@ pub fn unix_to_excel_1904_serial(unix_secs: i64) -> Option<f64> {
 /// part has sign quirks in the original definition that
 /// are not modelled here.
 pub fn ole_date_to_unix(ole: f64) -> Option<i64> {
-    if !ole.is_finite() || !(0.0..=2_958_466.0).contains(&ole) {
+    if !ole.is_finite() || !(0.0..2_958_466.0).contains(&ole) {
         return None;
     }
     Some(OLE_EPOCH_UNIX + (ole * 86_400.0).round() as i64)
@@ -994,7 +1014,8 @@ pub fn unix_to_ole_date(unix_secs: i64) -> Option<f64> {
     if since < 0 {
         return None;
     }
-    Some(since as f64 / 86_400.0)
+    let ole = since as f64 / 86_400.0;
+    (ole < 2_958_466.0).then_some(ole)
 }
 
 /// Classic Mac OS seconds (unsigned 32-bit count since
@@ -1014,10 +1035,12 @@ pub fn unix_to_mac_classic(unix_secs: i64) -> Option<(u32, u32)> {
     if since < 0 {
         return None;
     }
-    Some((
-        (since / 4_294_967_296) as u32,
-        (since % 4_294_967_296) as u32,
-    ))
+    // The inverse caps era at 100; never mint beyond it.
+    let era = since / 4_294_967_296;
+    if era > 100 {
+        return None;
+    }
+    Some((era as u32, (since % 4_294_967_296) as u32))
 }
 
 /// Checked Unix sub-second conversions. Each returns
@@ -1138,8 +1161,18 @@ impl QuietWindow {
         self.start_min > self.end_min
     }
 
-    /// Length of one window occurrence in minutes.
+    /// Whether the (public) fields form a window `new`
+    /// would accept.
+    fn is_valid(self) -> bool {
+        QuietWindow::new(self.start_min, self.end_min, self.days_mask).is_some()
+    }
+
+    /// Length of one window occurrence in minutes (0 for a
+    /// forged window outside `new`'s contract).
     pub fn duration_min(self) -> u32 {
+        if !self.is_valid() {
+            return 0;
+        }
         if self.wraps() {
             (1440 - self.start_min as u32) + self.end_min as u32
         } else {
@@ -1155,7 +1188,7 @@ impl QuietWindow {
     /// the window. `weekday` is 0=Sunday..6=Saturday and
     /// `minute` is minutes after local midnight.
     pub fn contains_local(self, weekday: u32, minute: u32) -> bool {
-        if weekday > 6 || minute >= 1440 {
+        if weekday > 6 || minute >= 1440 || !self.is_valid() {
             return false;
         }
         let (start, end) = (self.start_min as u32, self.end_min as u32);
@@ -1236,10 +1269,28 @@ fn local_reading(unix_secs: i64, offset_min: i32) -> Option<(u32, u32, u32)> {
 /// the quiet window (the instant itself when already
 /// outside). Works at a fixed UTC offset.
 pub fn next_allowed_instant(unix_secs: i64, offset_min: i32, window: QuietWindow) -> Option<i64> {
-    let (weekday, minute, second) = local_reading(unix_secs, offset_min)?;
-    match window.minutes_until_end(weekday, minute) {
-        None => Some(unix_secs),
-        Some(minutes) => unix_secs.checked_add(minutes as i64 * 60 - second as i64),
+    if !window.is_valid() {
+        return None;
+    }
+    // Step occurrence by occurrence: consecutive all-day
+    // windows chain (weekday-only quiet lifts Saturday),
+    // and a window that never lifts within a week is None
+    // rather than a deferral into itself.
+    let mut cursor = unix_secs;
+    for _ in 0..8 {
+        let (weekday, minute, second) = local_reading(cursor, offset_min)?;
+        match window.minutes_until_end(weekday, minute) {
+            None => return Some(cursor),
+            Some(minutes) => {
+                cursor = cursor.checked_add(minutes as i64 * 60 - second as i64)?;
+            }
+        }
+    }
+    let (weekday, minute, _) = local_reading(cursor, offset_min)?;
+    if window.contains_local(weekday, minute) {
+        None
+    } else {
+        Some(cursor)
     }
 }
 
@@ -1251,6 +1302,12 @@ pub fn evaluate_quiet(
     policy: QuietPolicy,
     exempt: bool,
 ) -> Option<QuietDecision> {
+    // A forged window (public fields `new` would refuse)
+    // must not read as "outside quiet hours": `contains_local`
+    // is false for it, which would otherwise answer Allowed.
+    if !window.is_valid() {
+        return None;
+    }
     let (weekday, minute, _) = local_reading(unix_secs, offset_min)?;
     if !window.contains_local(weekday, minute) {
         return Some(QuietDecision::Allowed);
@@ -1642,10 +1699,12 @@ pub fn timecode_to_frames(tc: Timecode, rate: FrameRate) -> Option<i64> {
 /// Labels wrap at 24 hours; counts beyond a day (or
 /// negative) are refused instead of wrapping silently.
 pub fn frames_to_timecode(frames: i64, rate: FrameRate) -> Option<Timecode> {
-    if frames < 0 {
+    let nominal = rate.nominal_fps() as i64;
+    // Bound before the drop-frame adjustment, which
+    // overflowed on huge counts (proof round 3).
+    if frames < 0 || frames >= nominal * 86_400 {
         return None;
     }
-    let nominal = rate.nominal_fps() as i64;
     let drop = rate.drop_count() as i64;
     let adjusted = if drop > 0 {
         let per_10_min = nominal * 600 - drop * 9;
@@ -1727,7 +1786,10 @@ pub struct IsoInterval {
 
 impl IsoInterval {
     pub fn duration_secs(self) -> i64 {
-        self.end_unix - self.start_unix
+        // Public fields can be forged to the i64 extremes;
+        // saturate like the sibling interval types instead
+        // of overflowing.
+        self.end_unix.saturating_sub(self.start_unix).max(0)
     }
 
     /// Half-open containment: start inclusive, end
@@ -1748,13 +1810,20 @@ fn parse_interval_parts(start: &str, end: &str) -> Option<IsoInterval> {
         let s = s.strip_prefix(['-', '+']).unwrap_or(s);
         s.starts_with('P')
     };
+    // Whole-second storage: fractional endpoints are
+    // refused rather than truncated (truncation accepted
+    // reversed intervals whose ends differed sub-second).
+    let instant = |s: &str| -> Option<i64> {
+        let parsed = parse_rfc3339(s)?;
+        (parsed.nanos == 0).then_some(parsed.unix_secs)
+    };
     let interval = match (is_duration(start), is_duration(end)) {
         (false, false) => IsoInterval {
-            start_unix: parse_rfc3339(start)?.unix_secs,
-            end_unix: parse_rfc3339(end)?.unix_secs,
+            start_unix: instant(start)?,
+            end_unix: instant(end)?,
         },
         (false, true) => {
-            let start_unix = parse_rfc3339(start)?.unix_secs;
+            let start_unix = instant(start)?;
             let duration = parse_iso_duration(end)?.total_seconds()?;
             IsoInterval {
                 start_unix,
@@ -1762,7 +1831,7 @@ fn parse_interval_parts(start: &str, end: &str) -> Option<IsoInterval> {
             }
         }
         (true, false) => {
-            let end_unix = parse_rfc3339(end)?.unix_secs;
+            let end_unix = instant(end)?;
             let duration = parse_iso_duration(start)?.total_seconds()?;
             IsoInterval {
                 start_unix: end_unix.checked_sub(duration)?,

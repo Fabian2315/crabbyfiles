@@ -262,21 +262,41 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        if chunk.len() == 1 {
-            return None;
-        }
+    // Padding is canonical: only at the very end, 1 or 2 '=',
+    // completing a 4-char quantum, with zero unused trailing bits.
+    // Anything after padding (or excess padding) is malformed, not
+    // a second value spliced onto the first.
+    let pad = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let body = &bytes[..bytes.len() - pad];
+    if body.contains(&b'=') {
+        return None;
+    }
+    if pad > 0 && bytes.len() % 4 != 0 {
+        return None;
+    }
+    if pad == 0 && body.len() % 4 == 1 {
+        return None;
+    }
+    let vals: Vec<u32> = body.iter().map(|b| val(*b)).collect::<Option<Vec<_>>>()?;
+    // Unused bits in the final partial quantum must be zero, so one
+    // byte string has exactly one accepted encoding.
+    match (pad, body.len() % 4) {
+        (2, 2) | (0, 2) if vals.last().is_some_and(|v| v & 0x0f != 0) => return None,
+        (1, 3) | (0, 3) if vals.last().is_some_and(|v| v & 0x03 != 0) => return None,
+        (2, r) if r != 2 => return None,
+        (1, r) if r != 3 => return None,
+        _ => {}
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
         let mut acc = 0u32;
-        let mut n = 0usize;
-        for &b in chunk {
-            if b == b'=' {
-                break;
-            }
-            acc = (acc << 6) | val(b)?;
-            n += 1;
+        for v in chunk {
+            acc = (acc << 6) | v;
         }
-        match n {
+        match chunk.len() {
             4 => out.extend_from_slice(&acc.to_be_bytes()[1..]),
             3 => out.extend_from_slice(&(acc << 6).to_be_bytes()[1..3]),
             2 => out.push((acc << 12 >> 16) as u8),
@@ -851,24 +871,81 @@ pub fn parse_known_hosts(text: &str) -> Vec<KnownHost> {
         let Some(key_blob) = base64_decode(encoded) else {
             continue;
         };
+        // The blob is an SSH wire string whose first field is the
+        // key algorithm; a line whose stated algorithm disagrees
+        // with its blob (or with no blob at all) trusts nothing.
+        let blob_alg_ok = key_blob.len() >= 4 && {
+            let n = u32::from_be_bytes(key_blob[..4].try_into().unwrap()) as usize;
+            key_blob.len() >= 4 + n && &key_blob[4..4 + n] == algorithm.as_bytes()
+        };
+        if !blob_alg_ok {
+            continue;
+        }
+        // Any malformed element poisons the whole line: partial
+        // trust from a spliced host list is not trust at all.
+        let mut line_hosts: Vec<(String, u16)> = Vec::new();
+        let mut line_ok = true;
         for host_field in hosts.split(',') {
             if host_field.starts_with("|1|") {
                 continue; // hashed host name: cannot match
             }
+            // Wildcard/negated patterns are OpenSSH matching rules
+            // this parser does not model; never treat them as
+            // literal host names.
+            if host_field.is_empty()
+                || host_field.starts_with(['!', '*', '?'])
+                || host_field.contains(['*', '?'])
+            {
+                line_ok = false;
+                break;
+            }
+            let valid_host = |h: &str| {
+                !h.is_empty()
+                    && h.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':')
+                    })
+            };
             let (host, port) = if let Some(rest) = host_field.strip_prefix('[') {
                 match rest.split_once("]:") {
-                    Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(22)),
-                    None => continue,
+                    Some((h, p))
+                        if valid_host(h)
+                            && !p.is_empty()
+                            && p.bytes().all(|b| b.is_ascii_digit())
+                            && !(p.len() > 1 && p.starts_with('0')) =>
+                    {
+                        match p.parse::<u16>() {
+                            // A malformed port must never fall back
+                            // to 22: that would extend trust to a
+                            // port the line never named.
+                            Ok(0) | Err(_) => {
+                                line_ok = false;
+                                break;
+                            }
+                            Ok(port) => (h.to_string(), port),
+                        }
+                    }
+                    _ => {
+                        line_ok = false;
+                        break;
+                    }
                 }
-            } else {
+            } else if valid_host(host_field) {
                 (host_field.to_string(), 22)
+            } else {
+                line_ok = false;
+                break;
             };
-            out.push(KnownHost {
-                host,
-                port,
-                algorithm: algorithm.to_string(),
-                key_blob: key_blob.clone(),
-            });
+            line_hosts.push((host, port));
+        }
+        if line_ok {
+            for (host, port) in line_hosts {
+                out.push(KnownHost {
+                    host,
+                    port,
+                    algorithm: algorithm.to_string(),
+                    key_blob: key_blob.clone(),
+                });
+            }
         }
     }
     out
@@ -2226,6 +2303,46 @@ mod tests {
             base64_decode(&crate::net::base64_encode(&data)).unwrap(),
             data
         );
+    }
+
+    #[test]
+    fn proof68_base64_and_known_hosts_hostile() {
+        // Padding only at the very end, in canonical amounts, with
+        // zero unused trailing bits; nothing after padding.
+        for bad in [
+            "TQ==TQ==", "TQ=A", "TWE=QQ", "TQ=", "TWE==", "TR==", "TWF=", "====", "TQ==\nQQ",
+        ] {
+            assert!(base64_decode(bad).is_none(), "accepted {bad:?}");
+        }
+        assert_eq!(base64_decode("TQ").unwrap(), b"M");
+        assert_eq!(base64_decode("TWE").unwrap(), b"Ma");
+        // A malformed [host]:port must not silently become port 22
+        // (false trust for the standard port).
+        for bad_port in ["abc", "99999", "22junk", "+22", "022", "0", ""] {
+            let text = format!("[nas.local]:{bad_port} ssh-ed25519 {FIXTURE_PUB_B64}");
+            assert!(parse_known_hosts(&text).is_empty(), "port {bad_port:?}");
+        }
+        for bad_host in [
+            "[]:2222",
+            "[nas.local]2222",
+            "nas.local,,other.local",
+            ",nas.local",
+            "nas.local,",
+            "!nas.local",
+            "*.local",
+        ] {
+            let text = format!("{bad_host} ssh-ed25519 {FIXTURE_PUB_B64}");
+            let parsed = parse_known_hosts(&text);
+            assert!(
+                parsed
+                    .iter()
+                    .all(|k| k.host != "nas.local" || bad_host.contains("other")),
+                "host {bad_host:?} parsed {parsed:?}"
+            );
+            if !bad_host.contains("other") {
+                assert!(parsed.is_empty(), "host {bad_host:?} parsed {parsed:?}");
+            }
+        }
     }
 
     #[test]

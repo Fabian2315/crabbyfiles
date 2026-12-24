@@ -27,6 +27,17 @@ use std::collections::HashSet;
 
 use crate::{highlight, word_bounds, word_right, Document, EditKind, TokenKind};
 
+/// Most net bytes one indentation conversion may add to the
+/// converted span. Tabs-to-spaces at width 16 expands each
+/// tab to up to 16 spaces, so an uncapped conversion turned
+/// 10 MB of tabs into ~160 MB of spaces (proof19). 16 MiB
+/// matches the crate's other expansion budgets
+/// (`MAX_ALIGN_PAD_BYTES`, `MAX_ALIGN_OUTPUT_BYTES`); a
+/// conversion that would grow the span by more is refused
+/// whole. Shrinking/same-size conversions are never refused
+/// by this cap, however large the span already is.
+const MAX_CONVERT_INDENTATION_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+
 impl Document {
     /// Line span a line command acts on: the selected lines, or
     /// the whole document when nothing is selected, with the
@@ -50,6 +61,7 @@ impl Document {
     /// of `delete_word_back`, which Ctrl+Backspace already had).
     /// A selection is deleted as-is, like Backspace/Delete.
     pub fn delete_word_forward(&mut self) {
+        self.normalize_caret();
         if self.has_selection() {
             self.backspace();
             return;
@@ -153,9 +165,10 @@ impl Document {
                 if matches!(span.kind, TokenKind::String | TokenKind::Comment) {
                     let a = (line_start + span.start).min(self.text.len());
                     let b = (line_start + span.end).min(self.text.len());
-                    for slot in masked.iter_mut().take(b).skip(a) {
-                        *slot = true;
-                    }
+                    // Slice fill, not take/skip: skip(a)
+                    // re-walked from 0 per string/comment
+                    // span, quadratic on span-heavy text.
+                    masked[a..b].fill(true);
                 }
                 if span.kind == TokenKind::String {
                     let s = (line_start + span.start).min(self.text.len());
@@ -270,19 +283,51 @@ impl Document {
     /// lines `first..=last`, or None when any of those lines is
     /// blank (the block is then not well-defined).
     fn paragraph_range(&self, first: usize, last: usize) -> Option<(usize, usize)> {
-        let blank = |l: usize| self.line_text(l).trim().is_empty();
-        if (first..=last).any(blank) {
-            return None;
+        // One pass over the document's lines with offsets:
+        // line_text(l) per probe rescanned from byte 0, so
+        // expanding in a long paragraph was quadratic.
+        let mut top: Option<(usize, usize)> = None; // (line, start)
+        let mut bottom: Option<(usize, usize)> = None; // (line, end)
+        let mut offset = 0usize;
+        for (i, line) in self.text.split('\n').enumerate() {
+            let start = offset;
+            let end = offset + line.len();
+            offset = end + 1;
+            if line.trim().is_empty() {
+                if i >= first && i <= last {
+                    return None;
+                }
+                if i < first {
+                    top = None;
+                }
+                if i > last {
+                    break;
+                }
+                continue;
+            }
+            if i <= last && top.is_none() {
+                // Candidate paragraph start: first non-blank
+                // line after the last blank before `first`,
+                // tracked by resetting on blanks above. But
+                // lines before the paragraph that follow a
+                // blank are its start only if no blank
+                // intervenes before `first`; resetting on
+                // every blank before first ensures that.
+                if i <= first {
+                    top = Some((i, start));
+                }
+            }
+            if i >= first {
+                bottom = Some((i, end));
+                if i == last {
+                    // Keep scanning to the paragraph's end.
+                    continue;
+                }
+            }
         }
-        let mut top = first;
-        while top > 0 && !blank(top - 1) {
-            top -= 1;
-        }
-        let mut bottom = last;
-        while bottom + 1 < self.line_count() && !blank(bottom + 1) {
-            bottom += 1;
-        }
-        Some((self.line_range(top).0, self.line_range(bottom).1))
+        let (_, start) = top?;
+        let (_, end) = bottom?;
+        Some((start, end))
     }
 
     /// Reverse the order of the selected lines (whole document
@@ -293,9 +338,7 @@ impl Document {
         if last <= first {
             return false;
         }
-        let mut lines: Vec<String> = (first..=last)
-            .map(|l| self.line_text(l).to_string())
-            .collect();
+        let mut lines: Vec<String> = self.line_span_texts(first, last);
         lines.reverse();
         self.replace_lines(first, last, lines)
     }
@@ -315,8 +358,7 @@ impl Document {
         let mut seen: HashSet<String> = HashSet::new();
         let mut kept: Vec<String> = Vec::new();
         let mut removed = 0usize;
-        for l in first..=last {
-            let line = self.line_text(l).to_string();
+        for line in self.line_span_texts(first, last) {
             if seen.insert(line.clone()) {
                 kept.push(line);
             } else {
@@ -342,14 +384,55 @@ impl Document {
     /// conversion cannot quietly strip a blank line's bytes.
     /// The visual column is preserved: a tab advances to the
     /// next multiple of `width`. Acts on the selected lines or
-    /// the whole document; returns lines changed.
+    /// the whole document; returns lines changed. A conversion
+    /// whose expanded output would grow the span by more than
+    /// `MAX_CONVERT_INDENTATION_EXPANSION_BYTES` is refused
+    /// whole (returns 0, text unchanged) rather than building
+    /// the expanded text first.
     pub fn convert_indentation(&mut self, to_tabs: bool, width: usize) -> usize {
         let width = width.clamp(1, 16);
         let (first, last) = self.transform_line_span();
+        let span_lines = self.line_span_texts(first, last);
+        // Measure the expanded output before building any new
+        // strings: total converted span size against the
+        // original span size plus the expansion budget.
+        let original_bytes: usize = span_lines
+            .iter()
+            .map(|line| line.len())
+            .fold(0usize, usize::saturating_add);
+        let output_cap = original_bytes.saturating_add(MAX_CONVERT_INDENTATION_EXPANSION_BYTES);
+        let mut output_bytes = 0usize;
+        for line in &span_lines {
+            let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+            let (indent, rest) = line.split_at(indent_len);
+            let new_len = if rest.is_empty() || indent.is_empty() {
+                line.len()
+            } else {
+                let mut col = 0usize;
+                for c in indent.chars() {
+                    col = if c == '\t' {
+                        (col / width + 1).saturating_mul(width)
+                    } else {
+                        col.saturating_add(1)
+                    };
+                }
+                let new_indent_len = if to_tabs {
+                    col / width + col % width
+                } else {
+                    col
+                };
+                rest.len().saturating_add(new_indent_len)
+            };
+            output_bytes = output_bytes.saturating_add(new_len);
+            if output_bytes > output_cap {
+                return 0;
+            }
+        }
         let mut changed = 0usize;
-        let lines: Vec<String> = (first..=last)
-            .map(|l| {
-                let line = self.line_text(l);
+        let lines: Vec<String> = span_lines
+            .iter()
+            .map(|line| {
+                let line = line.as_str();
                 let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
                 let (indent, rest) = line.split_at(indent_len);
                 if rest.is_empty() || indent.is_empty() {
@@ -358,9 +441,9 @@ impl Document {
                 let mut col = 0usize;
                 for c in indent.chars() {
                     col = if c == '\t' {
-                        (col / width + 1) * width
+                        (col / width + 1).saturating_mul(width)
                     } else {
-                        col + 1
+                        col.saturating_add(1)
                     };
                 }
                 let new_indent = if to_tabs {
@@ -438,14 +521,24 @@ impl Document {
             return 0;
         }
         self.snapshot(EditKind::Other);
-        // Apply right-to-left so earlier offsets stay valid.
+        // Rebuild in one pass: replace_range per token
+        // memmoved the document tail each time, quadratic
+        // when a selection held many numbers.
         let mut shift: isize = 0;
         let mut first_new: Option<(usize, usize)> = None;
-        for (s, e, new) in tokens.iter().rev() {
-            self.text.replace_range(*s..*e, new);
+        let mut rebuilt = String::with_capacity(self.text.len());
+        let mut cursor = 0usize;
+        for (s, e, new) in &tokens {
+            rebuilt.push_str(&self.text[cursor..*s]);
+            if first_new.is_none() {
+                first_new = Some((rebuilt.len(), rebuilt.len() + new.len()));
+            }
+            rebuilt.push_str(new);
             shift += new.len() as isize - (*e - *s) as isize;
-            first_new = Some((*s, *s + new.len()));
+            cursor = *e;
         }
+        rebuilt.push_str(&self.text[cursor..]);
+        self.text = rebuilt;
         if self.has_selection() || tokens.len() > 1 {
             self.anchor = a;
             self.cursor = (b as isize + shift).max(a as isize) as usize;
@@ -469,6 +562,49 @@ impl Document {
     /// selection reaching EOF.
     pub fn transpose_chars(&mut self) -> bool {
         use crate::grapheme::{next_grapheme, prev_grapheme};
+        self.normalize_caret();
+        // A hostile/stale caret or selection end inside a
+        // grapheme cluster split the cluster (proof16):
+        // prev/next from mid-cluster treated the halves as
+        // separate units. Snap the caret/selection start
+        // down to the cluster start and the selection end
+        // up to the cluster end first.
+        let snap_down = |text: &str, mut at: usize| loop {
+            if at == 0 {
+                return 0;
+            }
+            let prev = prev_grapheme(text, at);
+            if prev >= at || next_grapheme(text, prev) <= at {
+                return at;
+            }
+            at = prev;
+        };
+        let snap_up = |text: &str, at: usize| {
+            if at >= text.len() {
+                return text.len();
+            }
+            let prev = prev_grapheme(text, at);
+            let end = next_grapheme(text, prev);
+            if end > at {
+                end
+            } else {
+                at
+            }
+        };
+        if self.has_selection() {
+            let (a, b) = self.selection();
+            let (a, b) = (snap_down(&self.text, a), snap_up(&self.text, b));
+            if self.anchor <= self.cursor {
+                self.anchor = a;
+                self.cursor = b;
+            } else {
+                self.anchor = b;
+                self.cursor = a;
+            }
+        } else {
+            self.cursor = snap_down(&self.text, self.cursor);
+            self.anchor = self.cursor;
+        }
         let (a, b) = self.selection();
         let (left, mid, right) = if self.has_selection() {
             if b >= self.text.len() {
@@ -708,10 +844,13 @@ fn adjust_token(token: &str, delta: i64) -> Option<String> {
         let units =
             (int_part.parse::<i128>().ok()? * scale + frac_part.parse::<i128>().ok()?) * sign;
         let new = units.checked_add(i128::from(delta))?;
+        // Integer zero-padding preserved too (proof20:
+        // 007.50 adjusted to 7.51).
         let rendered = format!(
-            "{}.{:0>width$}",
+            "{:0>int_width$}.{:0>width$}",
             new.unsigned_abs() / scale as u128,
             new.unsigned_abs() % scale as u128,
+            int_width = int_part.len(),
             width = frac_part.len()
         );
         // Preserve a leading zero the original had (`0.5`, not
@@ -1206,5 +1345,27 @@ mod tests {
         // documented skip: it is too large, so it is intact).
         assert_eq!(d.line_count(), 5);
         assert!(d.text.contains("99999999999999999999999999999999999999"));
+    }
+    #[test]
+    fn proof7_forged_caret_transforms_do_not_panic() {
+        // delete_word_forward/transpose_chars used the pub
+        // cursor raw: forged past-end / mid-char carets panicked.
+        for (text, cursor) in [
+            ("hello world", usize::MAX),
+            ("éx", 1),
+            ("aé b", 2),
+            ("hello", 999),
+        ] {
+            let mut doc = Document::untitled(1);
+            doc.text = text.to_string();
+            doc.cursor = cursor;
+            doc.anchor = cursor;
+            doc.delete_word_forward();
+            let mut doc = Document::untitled(1);
+            doc.text = text.to_string();
+            doc.cursor = cursor;
+            doc.anchor = cursor;
+            let _ = doc.transpose_chars();
+        }
     }
 }

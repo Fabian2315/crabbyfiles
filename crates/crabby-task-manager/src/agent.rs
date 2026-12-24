@@ -201,6 +201,9 @@ pub struct StartupSummary {
     pub name: String,
     pub comment: String,
     pub exec: String,
+    /// Mechanism label, e.g. "LaunchAgent" / "LaunchDaemon"
+    /// (empty on the unsupported-platform placeholder row).
+    pub kind: &'static str,
     pub source: &'static str,
     pub status: &'static str,
     pub enabled: bool,
@@ -968,8 +971,11 @@ impl AgentApi {
     }
 
     /// List startup apps (Linux XDG autostart, macOS
-    /// LaunchAgents; other platforms report one
-    /// `supported: false` row explaining why).
+    /// LaunchAgents/LaunchDaemons, Windows Startup folders
+    /// and registry Run/RunOnce with `StartupApproved` state;
+    /// other platforms report one `supported: false` row
+    /// explaining why). Each row's `kind` names the mechanism
+    /// (e.g. "Windows registry Run").
     /// Read-only under `can_read`; `Exec=` lines need
     /// `can_read_cmdline` and are audited when included. There
     /// is deliberately no enable/disable verb here.
@@ -991,6 +997,7 @@ impl AgentApi {
                 name: String::new(),
                 comment: String::new(),
                 exec: String::new(),
+                kind: "",
                 source: "",
                 status: "",
                 enabled: false,
@@ -1028,6 +1035,7 @@ impl AgentApi {
                 } else {
                     String::new()
                 },
+                kind: e.kind.label(),
                 source: e.source.label(),
                 status: e.status.label(),
                 enabled: e.status.is_enabled(),
@@ -1558,9 +1566,10 @@ impl AgentApi {
     /// verb, run after the permission and confirmation gates:
     /// re-sample on a live facade, then refuse PID 0/1 and
     /// self ([`kill_guard`]), a pid absent from the latest
-    /// snapshot, an exact-name mismatch, kernel threads
-    /// (ppid 0) and ancestors of this process. Every refusal
-    /// is audited under `action`; success is audited by the
+    /// snapshot, an exact-name mismatch, protected rows
+    /// (kernel/system and Windows critical processes, see
+    /// [`crate::protected_reason`]) and ancestors of this
+    /// process. Every refusal is audited under `action`; success is audited by the
     /// caller once the backend reports.
     fn guard_target(
         &mut self,
@@ -1610,11 +1619,11 @@ impl AgentApi {
                 format!("pid {pid} does not have the expected name; refresh and retry"),
             ));
         }
-        if row.proc.ppid == 0 {
+        if let Some(reason) = crate::protected_reason(row, self.self_pid) {
             return Err(refuse(
                 self,
-                format!("refused {action} of pid {pid} {expected_name:?}: kernel thread"),
-                format!("refusing to act on pid {pid} (kernel thread)"),
+                format!("refused {action} of pid {pid} {expected_name:?}: {reason}"),
+                format!("refusing to act on pid {pid} ({reason})"),
             ));
         }
         if ancestors_of(&self.rows, self.self_pid).contains(&pid) {
@@ -2662,6 +2671,7 @@ mod tests {
             }],
             user_dir: "/home/u/.config/autostart".into(),
             system_dirs: vec!["/etc/xdg/autostart".into()],
+            daemon_dirs: Vec::new(),
             supported: true,
             note: None,
         };
@@ -2671,6 +2681,7 @@ mod tests {
         let listed = api.list_startup_apps(now).unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].enabled && listed[0].supported);
+        assert_eq!(listed[0].kind, "XDG autostart");
         assert_eq!(listed[0].exec, "", "Exec is a command line: withheld");
         assert!(api.audit().is_empty(), "no cmdline read, no audit entry");
         // With the cmdline grant the Exec line is included + audited,

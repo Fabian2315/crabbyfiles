@@ -40,21 +40,27 @@ pub mod agent;
 pub mod array_formulas;
 pub mod autocorrect;
 pub mod bibliography;
+pub mod bond_funcs;
 pub mod cf_manager;
 pub mod chart;
 pub mod compare;
+pub mod complex_funcs;
 pub mod consolidation;
+pub mod convert_funcs;
 pub mod cross_refs;
 pub mod custom_shows;
 pub mod data_connections;
 pub mod defined_names;
+pub mod dist_funcs;
 pub mod doc_properties;
 pub mod dv_manager;
+pub mod eng_funcs;
 pub mod equations;
 pub mod export;
 pub mod external_links;
 pub mod figures_index;
 pub mod footnote_manager;
+pub mod groupby;
 pub mod handouts;
 pub mod history;
 pub mod i18n;
@@ -63,13 +69,17 @@ pub mod inspector;
 pub mod lint;
 pub mod mail_merge;
 pub mod master_document;
+pub mod math_funcs;
 pub mod pdf_options;
 pub mod pivot;
 pub mod presenter_view;
 pub mod print;
 pub mod print_titles;
 pub mod readability;
+pub mod regex_funcs;
 pub mod regress;
+#[cfg(test)]
+mod roundtrip;
 pub mod sheet;
 pub mod slide_animation;
 pub mod slide_master;
@@ -79,6 +89,7 @@ pub mod solver;
 pub mod sparklines;
 pub mod spill;
 pub mod subtotals;
+pub mod text_info_funcs;
 pub mod text_boxes;
 pub mod theme_variants;
 pub mod tracked_changes;
@@ -195,4 +206,167 @@ pub(crate) fn split_fields(line: &str) -> Vec<String> {
     }
     fields.push(unesc(&cur));
     fields
+}
+
+/// Strict own-format record grammar helpers (chief lane 4).
+/// The lenient [`split_fields`]/[`unesc`] pair is shared by many
+/// small sidecar formats, but the primary document formats
+/// (`CRABDOC 1`, `CRABDECK 1`) must fail closed: a present but
+/// malformed record is refused by name instead of being
+/// defaulted, dropped, or spliced into a different document
+/// than the file spells. These helpers accept exactly what the
+/// writers emit (plus the documented older table record).
+
+/// A raw record line is well-formed only if every escape is one
+/// [`esc`] can emit (`\\`, `\n`, `\r`, `\t`, `\|`) and no raw
+/// control character appears (the writer escapes them all, so a
+/// raw one is never canonical).
+pub(crate) fn own_line_ok(line: &str) -> bool {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\' | 'n' | 'r' | 't' | '|') => {}
+                _ => return false,
+            }
+        } else if c.is_control() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Boolean field: exactly `0` or `1`, as the writers emit.
+pub(crate) fn own_flag(s: &str) -> Option<bool> {
+    match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Canonical unsigned count: decimal digits, no sign, no
+/// leading zero unless the value is exactly `0`, at most `max`.
+pub(crate) fn own_count(s: &str, max: usize) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|v| *v <= max)
+}
+
+/// Plain finite decimal: optional `-`, integer part with no
+/// leading zero unless exactly `0`, optional fraction with at
+/// least one digit. This is the only shape the writers emit
+/// (`{:.0}`/`{:.1}`/`{}` of a finite value); `NaN`, `inf`,
+/// exponents, grouping commas, `+` signs and bare `.5`/`5.`
+/// are refused rather than reinterpreted. Range-checked
+/// against `min..=max` (callers pass the model's real bounds).
+pub(crate) fn own_decimal(s: &str, min: f64, max: f64) -> Option<f64> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= min && *v <= max)
+}
+
+/// Colour field: empty means none; otherwise exactly six hex
+/// digits (`RRGGBB`), never a wider value silently truncated
+/// or reinterpreted.
+pub(crate) fn own_color(s: &str) -> Option<Option<u32>> {
+    if s.is_empty() {
+        return Some(None);
+    }
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok().map(Some)
+}
+
+/// FNV-1a 64 over the sealed prefix. This is a truncation /
+/// corruption detector for the own formats, not a security
+/// MAC: it makes a cut or mutated v2 file fail explicitly
+/// instead of loading as a shorter, different document.
+pub(crate) fn own_checksum(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Append the v2 terminator record `end|<lines>|<checksum>`
+/// sealing everything written so far. Writers emit v2;
+/// readers still accept unsealed v1 files (which cannot be
+/// truncation-checked, by construction of the old format).
+pub(crate) fn own_seal(mut out: String) -> String {
+    debug_assert!(out.ends_with('\n'));
+    let lines = out.lines().count();
+    let sum = own_checksum(out.as_bytes());
+    out.push_str(&format!("end|{lines}|{sum:016x}\n"));
+    out
+}
+
+/// Validate the header/seal of an own-format text. Returns
+/// the record text to parse (the sealed prefix for v2, the
+/// whole text for legacy v1) and whether it was sealed.
+/// A v2 text must end with exactly one canonical `end`
+/// record whose line count and checksum match the prefix;
+/// any truncation or mutation of a v2 file is refused here
+/// before a single record is interpreted.
+pub(crate) fn own_unseal<'a>(
+    s: &'a str,
+    v1_header: &str,
+    v2_header: &str,
+) -> Result<(&'a str, bool), String> {
+    let first = s.lines().next().unwrap_or("");
+    if first == v1_header {
+        return Ok((s, false));
+    }
+    if first != v2_header {
+        return Err(format!("not a {v2_header} file"));
+    }
+    let bad = |what: &str| format!("malformed {v2_header} file: {what}");
+    if !s.ends_with('\n') || s.contains('\r') {
+        return Err(bad("sealed file must end with a newline record"));
+    }
+    let body = &s[..s.len() - 1];
+    let (prefix, end_line) = match body.rfind('\n') {
+        Some(i) => (&s[..i + 1], &body[i + 1..]),
+        None => return Err(bad("missing end record")),
+    };
+    let fields: Vec<&str> = end_line.split('|').collect();
+    if fields.len() != 3 || fields[0] != "end" {
+        return Err(bad("missing or malformed end record"));
+    }
+    let lines = own_count(fields[1], usize::MAX)
+        .ok_or_else(|| bad("end record line count not canonical"))?;
+    if lines != prefix.lines().count() {
+        return Err(bad(
+            "end record line count mismatch (truncated or extended file)",
+        ));
+    }
+    let sum = fields[2];
+    if sum.len() != 16
+        || !sum
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || u64::from_str_radix(sum, 16).ok() != Some(own_checksum(prefix.as_bytes()))
+    {
+        return Err(bad(
+            "end record checksum mismatch (corrupt or mutated file)",
+        ));
+    }
+    Ok((prefix, true))
 }

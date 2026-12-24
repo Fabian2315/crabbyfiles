@@ -283,8 +283,10 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   unauthenticated DNS, so hosts fill the form for user
   confirmation. SRV delegation means hosts are not pinned
   to the mail domain, but must be plausible hostnames;
-  `.` means not offered; `_pop3s` is recorded unsupported
-  (no POP3 client). Only the service name leaves the
+  `.` means not offered; `_pop3s` is recorded but not
+  selectable (POP3 protocol client exists in
+  `crates/crabby-mail/src/pop3.rs`; account-setup wiring
+  owed). Only the service name leaves the
   machine - never the address local-part or a credential.
 - **Contacts** (persisted in the mailbox JSON as vCard
   text): sidebar Contacts opens an opaque modal with

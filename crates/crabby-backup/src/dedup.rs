@@ -77,7 +77,7 @@ use foundation::crypto::Sha256;
 
 use crate::lock::JobLock;
 use crate::{
-    create_unique_temp, ensure_real_dir, hex, invalid, is_sha256_hex, BackupError, BackupJob,
+    create_unique_temp, ensure_real_dir, hex, invalid, is_lower_sha256_hex, BackupError, BackupJob,
     Result, SnapshotManifest,
 };
 
@@ -199,11 +199,15 @@ pub fn chunk_refs(data: &[u8]) -> Vec<ChunkRef> {
 /// it ever becomes a path, so a manifest cannot point the store
 /// outside itself.
 pub fn chunk_path(store: &Path, sha256_hex: &str) -> Result<PathBuf> {
-    if !is_sha256_hex(sha256_hex) {
-        return invalid(format!("chunk hash {sha256_hex:?} is not 64 hex digits"));
+    // Canonical spelling only (proof153): writers emit lowercase
+    // hex, so an uppercase/mixed spelling is a second identity
+    // for the same chunk and must not alias the canonical path.
+    if !is_lower_sha256_hex(sha256_hex) {
+        return invalid(format!(
+            "chunk hash {sha256_hex:?} is not canonical lowercase 64 hex digits"
+        ));
     }
-    let lower = sha256_hex.to_ascii_lowercase();
-    Ok(store.join(&lower[..2]).join(&lower[2..]))
+    Ok(store.join(&sha256_hex[..2]).join(&sha256_hex[2..]))
 }
 
 /// The chunk store belonging to a snapshot directory
@@ -277,9 +281,10 @@ pub fn encode_chunk_for_store(chunk: &[u8]) -> Vec<u8> {
 /// as itself; anything else must be a well-formed container
 /// whose decoded bytes hash to the name. `None` is corrupt.
 pub fn decode_stored_chunk(raw: &[u8], sha256_hex: &str, plain_len: u32) -> Option<Vec<u8>> {
-    if raw.len() == plain_len as usize
-        && hex(&foundation::crypto::sha256(raw)) == sha256_hex.to_ascii_lowercase()
-    {
+    if !is_lower_sha256_hex(sha256_hex) {
+        return None;
+    }
+    if raw.len() == plain_len as usize && hex(&foundation::crypto::sha256(raw)) == sha256_hex {
         return Some(raw.to_vec());
     }
     if raw.len() >= plain_len as usize
@@ -290,7 +295,7 @@ pub fn decode_stored_chunk(raw: &[u8], sha256_hex: &str, plain_len: u32) -> Opti
         return None;
     }
     let plain = lz_decompress(&raw[CHUNK_CONTAINER_HEADER..], plain_len as usize)?;
-    if hex(&foundation::crypto::sha256(&plain)) != sha256_hex.to_ascii_lowercase() {
+    if hex(&foundation::crypto::sha256(&plain)) != sha256_hex {
         return None;
     }
     Some(plain)
@@ -766,8 +771,13 @@ pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<S
         let fanout = fanout?;
         let fan_name = fanout.file_name().to_string_lossy().into_owned();
         let fan_path = fanout.path();
+        // Canonical lowercase only: an uppercase fanout/name is
+        // invalid store content, never folded onto the chunk
+        // identity the writers emit (proof153).
         let fan_ok = fan_name.len() == 2
-            && fan_name.bytes().all(|b| b.is_ascii_hexdigit())
+            && fan_name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             && fs::symlink_metadata(&fan_path)
                 .map(|md| md.is_dir() && !md.file_type().is_symlink())
                 .unwrap_or(false);
@@ -778,15 +788,13 @@ pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<S
         for entry in fs::read_dir(&fan_path)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let hash = format!(
-                "{}{}",
-                fan_name.to_ascii_lowercase(),
-                name.to_ascii_lowercase()
-            );
+            let hash = format!("{fan_name}{name}");
             let md = fs::symlink_metadata(entry.path());
             let ok = name.len() == 62
-                && name.bytes().all(|b| b.is_ascii_hexdigit())
-                && is_sha256_hex(&hash)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && is_lower_sha256_hex(&hash)
                 && md
                     .as_ref()
                     .map(|m| m.is_file() && !m.file_type().is_symlink())
@@ -1346,5 +1354,42 @@ mod tests {
             decode_stored_chunk(&encoded, &text_hash, (text.len() + 1) as u32),
             None
         );
+    }
+
+    #[test]
+    fn proof153_dedup_sha256_canonical_spelling_only() {
+        let data = b"proof153 chunk bytes";
+        let hash = hex(&foundation::crypto::sha256(data));
+        let upper = hash.to_ascii_uppercase();
+        assert_ne!(hash, upper);
+        let store = Path::new("/nonexistent-store");
+        // Writers emit lowercase hex only: an uppercase or mixed
+        // spelling must not alias the canonical chunk identity.
+        assert!(chunk_path(store, &upper).is_err());
+        let mixed = format!("{}{}", &hash[..32], &hash[32..].to_ascii_uppercase());
+        if mixed != hash {
+            assert!(chunk_path(store, &mixed).is_err());
+        }
+        assert!(chunk_path(store, &format!(" {hash}")).is_err());
+        assert!(chunk_path(store, &format!("{hash} ")).is_err());
+        assert!(chunk_path(store, &format!("\u{a0}{hash}")).is_err());
+        assert!(chunk_path(store, &hash).is_ok());
+        // Stored-chunk decode likewise refuses a non-canonical name
+        // instead of lowercasing it into a match.
+        assert_eq!(decode_stored_chunk(data, &upper, data.len() as u32), None);
+        assert_eq!(
+            decode_stored_chunk(data, &hash, data.len() as u32),
+            Some(data.to_vec())
+        );
+        // A chunk file planted under an uppercase fanout/name is
+        // not the canonical chunk: GC scan reports it invalid
+        // instead of folding it onto the lowercase identity.
+        let tmp = TempDir::new("proof153-upper");
+        let fan = tmp.path().join(&upper[..2]);
+        fs::create_dir_all(&fan).unwrap();
+        fs::write(fan.join(&upper[2..]), data).unwrap();
+        let (chunks, invalid) = store_chunks(tmp.path()).unwrap();
+        assert!(!chunks.contains_key(&hash), "{chunks:?}");
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
     }
 }

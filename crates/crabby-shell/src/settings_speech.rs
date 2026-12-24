@@ -434,10 +434,14 @@ impl SpeechSettings {
         // against the profiles actually present.
         let mut pending_active: Option<String> = None;
         let mut pending_enabled = false;
-        // Duplicate scalars: first valid wins, later ones are
-        // counted (proof14: appended duplicates weakened
-        // push-to-talk / dictation privacy).
-        let mut seen_scalars: Vec<&str> = Vec::new();
+        // Duplicate scalars: the first occurrence claims the
+        // key, even if its value then fails to parse, so a
+        // later duplicate can never override it; later ones
+        // are counted (proof14: appended duplicates weakened
+        // push-to-talk / dictation privacy). HashSet: unknown
+        // keys are claimed too, and a Vec scan was quadratic
+        // over tens of thousands of short lines.
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -446,10 +450,9 @@ impl SpeechSettings {
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
                 if key != "speech.profile" {
-                    if seen_scalars.contains(&key) {
+                    if !seen_scalars.insert(key) {
                         return None;
                     }
-                    seen_scalars.push(key);
                 }
                 match key {
                     "speech.enabled" => pending_enabled = parse_bool(value)?,
@@ -866,6 +869,19 @@ mod proof14_tests {
             "{s:?}"
         );
         assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+
+    #[test]
+    fn proof15_invalid_first_scalar_still_claims_key() {
+        // Fail-safe pin: a malformed first value claims the
+        // key, so the later well-formed duplicate that would
+        // drop push-to-talk is still refused and the
+        // protective default stands.
+        let (s, skipped) =
+            SpeechSettings::from_text("speech.push_to_talk=junk\nspeech.push_to_talk=false\n")
+                .unwrap();
+        assert!(s.push_to_talk, "{s:?}");
+        assert!(skipped >= 2, "both lines not counted: {skipped}");
     }
 }
 

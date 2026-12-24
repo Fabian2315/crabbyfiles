@@ -298,6 +298,7 @@ fn validate_username(username: &str) -> Result<()> {
     if username.is_empty()
         || username.len() > MAX_USERNAME
         || username.starts_with('-')
+        || username.bytes().all(|b| b == b'.')
         || username.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
@@ -370,9 +371,16 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
         // the greeter: setting PATH/HOME/USER/SHELL or the
         // session-bus/display addresses would let the greeter
         // redirect the authenticated session it starts.
+        // Interpreter/loader search paths and option vars are
+        // code execution by another name (PYTHONPATH,
+        // NODE_OPTIONS, JAVA_TOOL_OPTIONS, askpass helpers,
+        // git config injection); XDG base dirs redirect where
+        // the session loads config/autostart from, like HOME.
         let loader_var = key.starts_with("LD_")
             || key.starts_with("DYLD_")
             || key.starts_with("PAM_")
+            || key.starts_with("GIT_CONFIG_")
+            || key.starts_with("MALLOC_")
             || matches!(
                 key,
                 "IFS"
@@ -387,10 +395,42 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "GREETD_SOCK"
                     | "DISPLAY"
                     | "WAYLAND_DISPLAY"
+                    | "WAYLAND_SOCKET"
                     | "DBUS_SESSION_BUS_ADDRESS"
+                    | "DBUS_SYSTEM_BUS_ADDRESS"
+                    | "AT_SPI_BUS_ADDRESS"
                     | "XDG_RUNTIME_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CONFIG_DIRS"
+                    | "XDG_DATA_DIRS"
                     | "SSH_AUTH_SOCK"
                     | "SESSION_MANAGER"
+                    | "PYTHONPATH"
+                    | "PYTHONSTARTUP"
+                    | "PYTHONHOME"
+                    | "NODE_OPTIONS"
+                    | "NODE_PATH"
+                    | "RUBYLIB"
+                    | "RUBYOPT"
+                    | "PERL5LIB"
+                    | "PERL5OPT"
+                    | "LUA_PATH"
+                    | "LUA_CPATH"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "_JAVA_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
+                    | "GIT_SSH"
+                    | "GIT_SSH_COMMAND"
+                    | "GIT_ASKPASS"
+                    | "SSH_ASKPASS"
+                    | "SUDO_ASKPASS"
+                    | "GLIBC_TUNABLES"
+                    | "GCONV_PATH"
+                    | "LOCPATH"
+                    | "NLSPATH"
             );
         if !key_ok
             || loader_var
@@ -688,6 +728,7 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
         let value =
             get(name).ok_or_else(|| GreetdError::Protocol(format!("response missing {name}")))?;
         if value.len() > MAX_MESSAGE_LEN
+            || value.chars().all(|c| matches!(c, ' ' | '\n' | '\t'))
             || value
                 .chars()
                 .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || crate::is_format_spoof(c))
@@ -705,10 +746,13 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
                 Some("auth_error") => GreetdErrorKind::Auth,
                 Some("error") => GreetdErrorKind::General,
                 Some(other) => {
+                    // greetd error kinds are snake_case tokens;
+                    // an empty/uppercase/digit-led spelling is a
+                    // second spelling, not a future kind.
+                    let mut bytes = other.bytes();
                     if other.len() > 64
-                        || !other
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || !bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+                        || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
                     {
                         return Err(GreetdError::Protocol(
                             "error_type is not a plain identifier".into(),
@@ -1134,6 +1178,37 @@ impl<S: Read + Write> GreetdClient<S> {
     }
 }
 
+/// Effective uid from `/proc/self/status` text: exactly one
+/// `Uid:` line, tab-separated canonical decimal
+/// real/effective/saved/fs fields. Anything else is not kernel
+/// output and proves nothing about ownership.
+#[cfg(unix)]
+fn parse_euid(status: &str) -> Option<u32> {
+    let mut lines = status.lines().filter(|l| l.starts_with("Uid:"));
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let fields: Vec<&str> = line.strip_prefix("Uid:")?.split('\t').collect();
+    // Kernel spelling: "Uid:\t<real>\t<effective>\t<saved>\t<fs>".
+    if fields.len() != 5 || !fields[0].is_empty() {
+        return None;
+    }
+    let canonical = |s: &str| -> Option<u32> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        s.parse().ok()
+    };
+    for field in &fields[1..] {
+        canonical(field)?;
+    }
+    canonical(fields[2])
+}
+
 #[cfg(unix)]
 impl GreetdClient<std::os::unix::net::UnixStream> {
     /// Connect to `$GREETD_SOCK`. The path must be absolute
@@ -1148,11 +1223,21 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
     }
 
     pub fn connect_path(path: &std::path::Path) -> Result<Self> {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-        {
+        // Exact spelling greetd sets (`/run/greetd-<pid>.sock`):
+        // `components()` normalises `//` and `/./` away, so judge
+        // the raw spelling, not the normalised one. A dirty
+        // spelling is a planted/foreign value, not greetd's.
+        let clean_spelling = path.to_str().is_some_and(|s| {
+            s.len() > 1
+                && s.starts_with('/')
+                && !s.ends_with('/')
+                && !s.contains("//")
+                && !s.split('/').any(|part| part == "." || part == "..")
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || crate::is_format_spoof(c))
+        });
+        if !clean_spelling {
             return Err(GreetdError::Invalid(
                 "GREETD_SOCK path is not a clean absolute path".into(),
             ));
@@ -1170,15 +1255,20 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
                     "GREETD_SOCK is not a non-world-writable socket".into(),
                 ));
             }
-            let euid = std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find_map(|l| l.strip_prefix("Uid:"))
-                        .and_then(|r| r.split_whitespace().nth(1))
-                        .and_then(|v| v.parse::<u32>().ok())
-                });
-            if let Some(euid) = euid {
+            // On Linux the ownership check must not fail open:
+            // an unreadable/unparseable /proc/self/status means
+            // we cannot prove the socket is ours or root's, so
+            // refuse rather than connect a password to it.
+            #[cfg(target_os = "linux")]
+            {
+                let euid = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|s| parse_euid(&s))
+                    .ok_or_else(|| {
+                        GreetdError::Invalid(
+                            "cannot determine effective uid for GREETD_SOCK ownership".into(),
+                        )
+                    })?;
                 if md.uid() != 0 && md.uid() != euid {
                     return Err(GreetdError::Invalid(
                         "GREETD_SOCK socket is owned by another user".into(),
@@ -1614,5 +1704,159 @@ mod tests {
                 &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()]
             )
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof119_tests {
+    use super::*;
+
+    #[test]
+    fn proof119_session_env_loader_and_redirect_vars_refused() {
+        let cmd = vec!["/usr/bin/crabby-shell".to_string()];
+        for env in [
+            "PYTHONPATH=/tmp/evil",
+            "PYTHONSTARTUP=/tmp/evil.py",
+            "PYTHONHOME=/tmp/evil",
+            "NODE_OPTIONS=--require=/tmp/evil.js",
+            "NODE_PATH=/tmp/evil",
+            "RUBYLIB=/tmp/evil",
+            "RUBYOPT=-r/tmp/evil",
+            "PERL5LIB=/tmp/evil",
+            "PERL5OPT=-Mevil",
+            "LUA_PATH=/tmp/?.lua",
+            "LUA_CPATH=/tmp/?.so",
+            "JAVA_TOOL_OPTIONS=-javaagent:/tmp/evil.jar",
+            "_JAVA_OPTIONS=-javaagent:/tmp/evil.jar",
+            "JDK_JAVA_OPTIONS=-javaagent:/tmp/evil.jar",
+            "GIT_SSH_COMMAND=/tmp/evil",
+            "GIT_ASKPASS=/tmp/evil",
+            "SSH_ASKPASS=/tmp/evil",
+            "SUDO_ASKPASS=/tmp/evil",
+            "GIT_CONFIG_COUNT=1",
+            "GIT_CONFIG_KEY_0=core.sshCommand",
+            "XDG_CONFIG_HOME=/tmp/evil",
+            "XDG_DATA_HOME=/tmp/evil",
+            "XDG_CACHE_HOME=/tmp/evil",
+            "XDG_STATE_HOME=/tmp/evil",
+            "XDG_CONFIG_DIRS=/tmp/evil",
+            "XDG_DATA_DIRS=/tmp/evil",
+            "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/evil",
+            "AT_SPI_BUS_ADDRESS=unix:path=/tmp/evil",
+            "WAYLAND_SOCKET=3",
+            "GLIBC_TUNABLES=glibc.malloc.check=1",
+            "GCONV_PATH=/tmp/evil",
+            "LOCPATH=/tmp/evil",
+            "NLSPATH=/tmp/evil/%N",
+            "MALLOC_TRACE=/tmp/evil",
+        ] {
+            assert!(
+                validate_start(&cmd, &[env.to_string()]).is_err(),
+                "env {env} refused"
+            );
+        }
+        // Benign session env stays allowed (pins).
+        for env in [
+            "LANG=en_US.UTF-8",
+            "XDG_SESSION_TYPE=wayland",
+            "TERM=xterm-256color",
+        ] {
+            assert!(
+                validate_start(&cmd, &[env.to_string()]).is_ok(),
+                "env {env} allowed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof157_tests {
+    use super::*;
+
+    #[test]
+    fn proof157_peer_text_and_error_type_are_writer_shaped() {
+        // U+1680 OGHAM SPACE MARK is in the canonical format/
+        // space-spoof set other crates refuse; a PAM prompt
+        // padded with it paints a blank-looking prompt.
+        for payload in [
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"Password:\\u1680\"}",
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"\"}",
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"info\",\"auth_message\":\"  \\n\\t\"}",
+            "{\"type\":\"error\",\"error_type\":\"\",\"description\":\"nope\"}",
+            "{\"type\":\"error\",\"error_type\":\"Auth_Error\",\"description\":\"nope\"}",
+            "{\"type\":\"error\",\"error_type\":\"9lives\",\"description\":\"nope\"}",
+            "{\"type\":\"error\",\"error_type\":\"auth_error\",\"description\":\"\"}",
+        ] {
+            assert!(
+                decode_response(payload.as_bytes()).is_err(),
+                "{payload:?} must refuse"
+            );
+        }
+        // Pins: ordinary prompt and snake_case unknown kind pass.
+        assert!(decode_response(
+            b"{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"Password: \"}"
+        )
+        .is_ok());
+        assert!(decode_response(
+            b"{\"type\":\"error\",\"error_type\":\"future_kind2\",\"description\":\"nope\"}"
+        )
+        .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof157_greetd_socket_path_spelling_is_clean() {
+        for dirty in [
+            "//run/greetd.sock",
+            "/run//greetd.sock",
+            "/run/./greetd.sock",
+            "/run/greetd.sock/",
+            "/run/.",
+            "/.",
+        ] {
+            match GreetdClient::connect_path(std::path::Path::new(dirty)) {
+                Err(GreetdError::Invalid(_)) => {}
+                Err(e) => panic!("{dirty:?} must be Invalid, got {e}"),
+                Ok(_) => panic!("{dirty:?} must refuse"),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof157_euid_tests {
+    use super::parse_euid;
+
+    #[test]
+    fn proof157_euid_is_exact_kernel_spelling() {
+        assert_eq!(
+            parse_euid("Name:\tx\nUid:\t1000\t1001\t1001\t1001\n"),
+            Some(1001)
+        );
+        for bad in [
+            "Uid: 1000 1001 1001 1001\n",
+            "Uid:\t01000\t1001\t1001\t1001\n",
+            "Uid:\t1000\t1001\n",
+            "Uid:\t1000\t1001\t1001\t1001\t1001\n",
+            "Uid:\t1000\t1001\t1001\t1001\nUid:\t0\t0\t0\t0\n",
+            "Uid:\t1000\t+1001\t1001\t1001\n",
+            "NoUid:\t1000\t1001\t1001\t1001\n",
+        ] {
+            assert_eq!(parse_euid(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::validate_username;
+    #[test]
+    fn proof173_dot_only_usernames_refused() {
+        for bad in [".", "..", "..."] {
+            assert!(validate_username(bad).is_err(), "{bad:?} is not a user");
+        }
+        for good in ["roshan", "first.last", "user@domain"] {
+            assert!(validate_username(good).is_ok(), "{good:?}");
+        }
     }
 }

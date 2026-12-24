@@ -649,7 +649,8 @@ pub fn build_initial_stack(
     // Auxv values come from pub image fields: a forged entry or
     // phdr pointing into kernel space must not reach userland,
     // and an interior NUL would silently truncate argv0.
-    if argv0.contains(&0)
+    if argv0.is_empty()
+        || argv0.iter().any(|&b| b < 0x20 || b == 0x7f)
         || !(USER_VA_MIN..USER_VA_MAX).contains(&image.entry)
         || (image.phdr_vaddr != 0 && !(USER_VA_MIN..USER_VA_MAX).contains(&image.phdr_vaddr))
         || image.phnum == 0
@@ -1301,5 +1302,46 @@ mod proof15_tests {
             page_info(&image, 0x400000).is_some(),
             "agreeing page refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_argv0_control_chars_refused() {
+        // argv0 with ESC/control bytes (only NUL was checked)
+        // lands on the initial stack and in every log line
+        // that echoes the program name: terminal injection
+        // from a forged image name.
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        segments[0] = Some(LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        let image = ElfImage {
+            entry: 0x4000B0,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        };
+        let mut buf = [0u8; 4096];
+        for argv0 in [&b"prog\x1b[2J"[..], b"prog\nfake", b"prog\x7f", b""] {
+            assert_eq!(
+                build_initial_stack(&mut buf, 0x0000_7FFF_FFFF_0000, &image, argv0),
+                Err(StackError::InvalidImage),
+                "argv0 {argv0:?} accepted"
+            );
+        }
+        assert!(build_initial_stack(&mut buf, 0x0000_7FFF_FFFF_0000, &image, b"prog").is_ok());
     }
 }
