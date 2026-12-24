@@ -251,6 +251,22 @@ fn split_option(line: &str) -> Option<(String, String)> {
     Some((keyword, value))
 }
 
+/// Untrusted config text quoted in a warning/error: controls
+/// and spoof-format stripped, length capped. Warnings reach
+/// the UI/log; a hostile keyword must not carry ESC/bidi
+/// into them (proof round 10).
+fn note_safe(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(48)
+        .collect();
+    if text.chars().take(49).count() > 48 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 /// Parse config text into blocks. Never fails wholesale:
 /// problems land in `errors`/`warnings` with line numbers
 /// and parsing continues, because a preview tool that
@@ -296,7 +312,8 @@ pub fn parse(text: &str) -> ParseReport {
             report.errors.push(ParseIssue {
                 line: lineno,
                 message: format!(
-                    "value for '{keyword}' exceeds {MAX_VALUE_CHARS} chars; line skipped"
+                    "value for '{}' exceeds {MAX_VALUE_CHARS} chars; line skipped",
+                    note_safe(&keyword)
                 ),
             });
             continue;
@@ -304,12 +321,27 @@ pub fn parse(text: &str) -> ParseReport {
         match keyword.as_str() {
             "host" => {
                 flush(&mut report, &mut current);
-                let patterns: Vec<String> = value
+                let all_patterns: Vec<String> = value
                     .split(|c: char| c.is_whitespace() || c == ',')
                     .filter(|p| !p.is_empty())
-                    .take(MAX_PATTERNS)
                     .map(str::to_string)
                     .collect();
+                // Truncating the list could drop a `!`
+                // negation past the cap and apply the block
+                // to the very host it excluded. An over-cap
+                // line is refused whole (empty patterns match
+                // nothing) and reported (proof round 6).
+                let patterns = if all_patterns.len() > MAX_PATTERNS {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: format!(
+                            "Host line has more than {MAX_PATTERNS} patterns; block refused"
+                        ),
+                    });
+                    Vec::new()
+                } else {
+                    all_patterns
+                };
                 if patterns.is_empty() {
                     report.errors.push(ParseIssue {
                         line: lineno,
@@ -324,11 +356,22 @@ pub fn parse(text: &str) -> ParseReport {
             }
             "match" => {
                 flush(&mut report, &mut current);
-                let criteria: Vec<String> = value
-                    .split_whitespace()
-                    .take(MAX_PATTERNS)
-                    .map(str::to_string)
-                    .collect();
+                let all_criteria: Vec<String> =
+                    value.split_whitespace().map(str::to_string).collect();
+                // Same truncation hazard as Host: dropping a
+                // trailing `exec`/negation criterion would let
+                // the block apply. Refuse the block whole.
+                let criteria = if all_criteria.len() > MAX_PATTERNS {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: format!(
+                            "Match line has more than {MAX_PATTERNS} criteria; block refused"
+                        ),
+                    });
+                    Vec::new()
+                } else {
+                    all_criteria
+                };
                 if criteria.is_empty() {
                     report.errors.push(ParseIssue {
                         line: lineno,
@@ -356,14 +399,15 @@ pub fn parse(text: &str) -> ParseReport {
                     report.warnings.push(ParseIssue {
                         line: lineno,
                         message: format!(
-                            "unknown keyword '{keyword}' (ssh may ignore or reject it)"
+                            "unknown keyword '{}' (ssh may ignore or reject it)",
+                            note_safe(&keyword)
                         ),
                     });
                 }
                 if value.is_empty() {
                     report.errors.push(ParseIssue {
                         line: lineno,
-                        message: format!("keyword '{keyword}' with no value"),
+                        message: format!("keyword '{}' with no value", note_safe(&keyword)),
                     });
                     continue;
                 }
@@ -397,37 +441,64 @@ pub fn parse(text: &str) -> ParseReport {
 /// ssh glob match: `*` any run, `?` one char. Iterative
 /// two-pointer matcher, linear-ish and allocation-free, so
 /// a hostile pattern cannot backtrack the UI to death.
+/// Pattern/text past [`MAX_VALUE_CHARS`] never match
+/// (proof 16: both sides were collected whole into
+/// `Vec<char>` despite the allocation-free doc).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    if pattern.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS
+        || text.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS
+    {
+        return false;
+    }
+    fn next(s: &str, at: usize) -> Option<(char, usize)> {
+        s[at..].chars().next().map(|c| (c, at + c.len_utf8()))
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ti;
-            pi += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
+    // (pattern index after the star, text index the star
+    // has consumed up to) for backtracking.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        let (tc, tnext) = next(text, ti).expect("ti is a char boundary");
+        match next(pattern, pi) {
+            Some(('?', pnext)) => {
+                pi = pnext;
+                ti = tnext;
+            }
+            Some(('*', pnext)) => {
+                star = Some((pnext, ti));
+                pi = pnext;
+            }
+            Some((pc, pnext)) if pc == tc => {
+                pi = pnext;
+                ti = tnext;
+            }
+            _ => match star {
+                Some((pnext, mark)) => {
+                    let (_, mnext) = next(text, mark).expect("mark is a char boundary");
+                    star = Some((pnext, mnext));
+                    pi = pnext;
+                    ti = mnext;
+                }
+                None => return false,
+            },
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+    while let Some(('*', pnext)) = next(pattern, pi) {
+        pi = pnext;
     }
-    pi == p.len()
+    pi == pattern.len()
 }
 
 /// Does a `Host` pattern list match `alias`? A negated
 /// match vetoes the block even if a positive pattern also
 /// matches (ssh_config(5) semantics).
 pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
+    // Past the parser's pattern cap the deciding pattern
+    // could hide beyond examination: refuse whole
+    // (proof 16).
+    if patterns.len() > MAX_PATTERNS {
+        return false;
+    }
     let mut positive = false;
     for pattern in patterns {
         if let Some(negated) = pattern.strip_prefix('!') {
@@ -445,12 +516,14 @@ pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
 /// order, de-duplicated — the completion/favourites list.
 pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for block in &config.blocks {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Forged configs are bounded like parsed ones.
+    for block in config.blocks.iter().take(MAX_BLOCKS) {
         if let BlockKind::Host(patterns) = &block.kind {
             for pattern in patterns {
                 if !pattern.starts_with('!')
                     && !pattern.contains(['*', '?'])
-                    && !out.contains(pattern)
+                    && seen.insert(pattern.as_str())
                 {
                     out.push(pattern.clone());
                 }
@@ -519,6 +592,11 @@ fn split_bind_port(text: &str) -> Option<(String, u16)> {
 /// Parse one forward value. `None` on malformed input; the
 /// resolver records a warning rather than guessing.
 pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
+    // Over-cap values refuse before splitting whole
+    // (proof16 supplement).
+    if value.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
+        return None;
+    }
     let parts: Vec<&str> = value.split_whitespace().collect();
     match kind {
         ForwardKind::Dynamic => {
@@ -539,8 +617,23 @@ pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
             if parts.len() != 2 {
                 return None;
             }
-            // Unix-socket forms contain a path separator.
-            if parts[0].contains('/') || parts[1].contains('/') {
+            // Unix-socket forms: each side must independently
+            // be an absolute (or ~/) socket path or a valid
+            // port form. A stray '/' in a hostname is not a
+            // socket forward (proof round 10).
+            let is_socket = |side: &str| {
+                (side.starts_with('/') || side.starts_with("~/"))
+                    && side.len() <= 512
+                    && !side.chars().any(|c| c.is_control())
+            };
+            if is_socket(parts[0]) || is_socket(parts[1]) {
+                let listen_ok = is_socket(parts[0]) || split_bind_port(parts[0]).is_some();
+                let dest_ok = is_socket(parts[1])
+                    || split_bind_port(parts[1])
+                        .is_some_and(|(host, port)| !host.is_empty() && port != 0);
+                if !listen_ok || !dest_ok {
+                    return None;
+                }
                 return Some(Forward {
                     kind,
                     bind: String::new(),
@@ -549,6 +642,9 @@ pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
                     dest_port: 0,
                     socket_path: format!("{} -> {}", parts[0], parts[1]),
                 });
+            }
+            if parts[0].contains('/') || parts[1].contains('/') {
+                return None;
             }
             let (bind, listen_port) = split_bind_port(parts[0])?;
             let (dest_host, dest_port) = split_bind_port(parts[1])?;
@@ -570,7 +666,10 @@ pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
 /// The effective options for one alias after first-value-wins
 /// resolution. Modelled fields are typed; everything else
 /// known lands in `extras` (lower-cased keyword → value).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `Debug` carries counts/presence only: command hooks,
+/// identity paths and extras values never reach a log
+/// through it (proof 16).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EffectiveHost {
     pub alias: String,
     pub hostname: String,
@@ -592,6 +691,28 @@ pub struct EffectiveHost {
     pub warnings: Vec<String>,
 }
 
+impl std::fmt::Debug for EffectiveHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectiveHost")
+            .field(
+                "alias",
+                &crate::host_osc::sanitize_host_text(&self.alias, 64),
+            )
+            .field("port", &self.port)
+            .field("identity_files", &self.identity_files.len())
+            .field("certificate_files", &self.certificate_files.len())
+            .field("forwards", &self.forwards.len())
+            .field("proxy_jump", &self.proxy_jump.is_some())
+            .field("proxy_command", &self.proxy_command.is_some())
+            .field("local_command", &self.local_command.is_some())
+            .field("remote_command", &self.remote_command.is_some())
+            .field("extras", &self.extras.len())
+            .field("matched_block_lines", &self.matched_block_lines.len())
+            .field("warnings", &self.warnings.len())
+            .finish_non_exhaustive()
+    }
+}
+
 fn truthy(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
@@ -609,6 +730,17 @@ fn match_criteria(
     ctx: &ResolveContext,
     warnings: &mut Vec<String>,
 ) -> bool {
+    // Forged criteria past the parser cap refuse whole
+    // instead of minting a warning per token (proof16
+    // supplement).
+    if criteria.len() > MAX_PATTERNS {
+        if warnings.len() < 32 {
+            warnings.push(format!(
+                "Match block has more than {MAX_PATTERNS} criteria; block treated as non-matching"
+            ));
+        }
+        return false;
+    }
     let mut i = 0;
     let mut any = false;
     while i < criteria.len() {
@@ -628,7 +760,17 @@ fn match_criteria(
                 ));
                 Some(true)
             }
-            "host" | "originalhost" | "user" | "localuser" | "tagged" | "command" => {
+            "tagged" | "command" => {
+                // No tag/command subject exists in this
+                // planner. Matching against "" made
+                // `Match command *` apply unconditionally;
+                // fail closed like `exec` (proof round 6).
+                warnings.push(format!(
+                    "Match {name} criterion has no subject in the planner; block treated as non-matching"
+                ));
+                return false;
+            }
+            "host" | "originalhost" | "user" | "localuser" => {
                 let Some(patterns) = criteria.get(i + 1) else {
                     warnings.push(format!("Match {name} with no pattern list"));
                     return false;
@@ -637,10 +779,16 @@ fn match_criteria(
                 let subject = match name.as_str() {
                     "host" | "originalhost" => alias,
                     "user" => effective_user,
-                    "localuser" => ctx.local_user.as_str(),
-                    _ => "",
+                    _ => ctx.local_user.as_str(),
                 };
-                let list: Vec<String> = patterns.split(',').map(str::to_string).collect();
+                if patterns.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
+                    return false;
+                }
+                let list: Vec<String> = patterns
+                    .split(',')
+                    .take(MAX_PATTERNS + 1)
+                    .map(str::to_string)
+                    .collect();
                 Some(host_patterns_match(&list, subject))
             }
             "exec" => {
@@ -654,7 +802,8 @@ fn match_criteria(
             }
             other => {
                 warnings.push(format!(
-                    "unknown Match criterion '{other}'; block treated as non-matching"
+                    "unknown Match criterion '{}'; block treated as non-matching",
+                    note_safe(other)
                 ));
                 return false;
             }
@@ -680,34 +829,81 @@ pub fn expand_tokens(
     port: u16,
     ctx: &ResolveContext,
 ) -> (String, Vec<String>) {
-    let mut out = String::with_capacity(value.len());
+    // Expansion is capped: `%h` repeated against a long
+    // hostname amplified a 2 KiB value into megabytes, and
+    // unknown tokens minted a note each (proof 13). Past
+    // the cap the expansion stops and says so once.
+    // Examined input is capped too, and the output length
+    // is tracked, not recounted per character: empty
+    // replacements never grew the output, so the output
+    // cap alone let a hostile value scan without bound,
+    // and `out.chars().count()` per step was quadratic
+    // (proof 16).
+    const MAX_EXPANDED_CHARS: usize = 8192;
+    const MAX_EXAMINED_CHARS: usize = 16_384;
+    const MAX_NOTES: usize = 32;
+    let mut out = String::with_capacity(value.len().min(MAX_EXPANDED_CHARS));
+    let mut out_chars = 0usize;
     let mut notes = Vec::new();
+    let note = |notes: &mut Vec<String>, text: String| {
+        if notes.len() < MAX_NOTES {
+            notes.push(text);
+        }
+    };
     let mut chars = value.chars();
+    let mut examined = 0usize;
     while let Some(c) = chars.next() {
+        examined += 1;
+        if examined > MAX_EXAMINED_CHARS || out_chars >= MAX_EXPANDED_CHARS {
+            note(
+                &mut notes,
+                "token expansion cap reached; value truncated".into(),
+            );
+            break;
+        }
         if c != '%' {
             out.push(c);
+            out_chars += 1;
             continue;
         }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('h') => out.push_str(hostname),
-            Some('n') => out.push_str(alias),
-            Some('p') => out.push_str(&port.to_string()),
-            Some('r') => out.push_str(user),
-            Some('u') => out.push_str(&ctx.local_user),
-            Some('d') => out.push_str(&ctx.home_dir),
-            Some('l') => out.push_str(&ctx.local_host),
+        examined += 1;
+        let replacement: Option<String> = match chars.next() {
+            Some('%') => Some("%".into()),
+            Some('h') => Some(hostname.to_string()),
+            Some('n') => Some(alias.to_string()),
+            Some('p') => Some(port.to_string()),
+            Some('r') => Some(user.to_string()),
+            Some('u') => Some(ctx.local_user.clone()),
+            Some('d') => Some(ctx.home_dir.clone()),
+            Some('l') => Some(ctx.local_host.clone()),
             Some(other) => {
-                notes.push(format!(
-                    "token %{other} needs host state the planner does not have; left literal"
-                ));
-                out.push('%');
-                out.push(other);
+                note(
+                    &mut notes,
+                    format!(
+                        "token %{} needs host state the planner does not have; left literal",
+                        note_safe(&other.to_string())
+                    ),
+                );
+                Some(format!("%{other}"))
             }
             None => {
-                notes.push("trailing lone % left literal".into());
-                out.push('%');
+                note(&mut notes, "trailing lone % left literal".into());
+                Some("%".into())
             }
+        };
+        if let Some(replacement) = replacement {
+            let room = MAX_EXPANDED_CHARS.saturating_sub(out_chars);
+            let replacement_chars = replacement.chars().take(room + 1).count();
+            if replacement_chars > room {
+                out.extend(replacement.chars().take(room));
+                note(
+                    &mut notes,
+                    "token expansion cap reached; value truncated".into(),
+                );
+                break;
+            }
+            out_chars += replacement_chars;
+            out.push_str(&replacement);
         }
     }
     (out, notes)
@@ -724,8 +920,19 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
         port: 22,
         ..Default::default()
     };
-    let mut seen: Vec<String> = Vec::new();
-    for block in &config.blocks {
+    // proof21: HashSet, not a linear Vec scan per option
+    // (forged configs: caps are per-block, the product was
+    // quadratic), plus an aggregate examined-options cap.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut examined_options = 0usize;
+    // Forged configs are bounded like parsed ones: past
+    // the block cap the rest is not examined (proof 13).
+    if config.blocks.len() > MAX_BLOCKS {
+        eff.warnings.push(format!(
+            "block cap ({MAX_BLOCKS}) reached; later blocks not examined"
+        ));
+    }
+    for block in config.blocks.iter().take(MAX_BLOCKS) {
         let applies = match &block.kind {
             BlockKind::Global => true,
             BlockKind::Host(patterns) => host_patterns_match(patterns, alias),
@@ -737,13 +944,47 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
             continue;
         }
         eff.matched_block_lines.push(block.line);
-        for option in &block.options {
-            let key = option.keyword.as_str();
-            if !is_cumulative(key) {
-                if seen.iter().any(|s| s == key) {
-                    continue; // first obtained value wins
+        if block.options.len() > MAX_OPTIONS_PER_BLOCK {
+            eff.warnings.push(format!(
+                "option cap ({MAX_OPTIONS_PER_BLOCK}) for block at line {}; later options not examined",
+                block.line
+            ));
+        }
+        for option in block.options.iter().take(MAX_OPTIONS_PER_BLOCK) {
+            examined_options += 1;
+            if examined_options > 16_384 {
+                if !eff
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("aggregate option cap"))
+                {
+                    eff.warnings.push(
+                        "aggregate option cap (16384) reached; later options not examined"
+                            .to_string(),
+                    );
                 }
-                seen.push(key.to_string());
+                break;
+            }
+            let key = option.keyword.as_str();
+            // The parser lower-cases keywords; a forged
+            // non-canonical keyword must not silently land
+            // in extras while modelled fields keep defaults.
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                if eff.warnings.len() < 512 {
+                    eff.warnings.push(format!(
+                        "line {}: non-canonical keyword '{}' ignored",
+                        option.line,
+                        note_safe(key)
+                    ));
+                }
+                continue;
+            }
+            if !is_cumulative(key) && !seen.insert(key.to_string()) {
+                continue; // first obtained value wins
             }
             match key {
                 "hostname" => eff.hostname = option.value.clone(),
@@ -752,17 +993,31 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                     Some(p) => eff.port = p,
                     None => eff.warnings.push(format!(
                         "line {}: invalid Port '{}'; keeping {}",
-                        option.line, option.value, eff.port
+                        option.line,
+                        note_safe(&option.value),
+                        eff.port
                     )),
                 },
                 "identityfile" => {
                     if eff.identity_files.len() < MAX_IDENTITY_FILES {
                         eff.identity_files.push(option.value.clone());
+                    } else if !eff.warnings.iter().any(|w| w.contains("identity file cap")) {
+                        eff.warnings.push(format!(
+                            "identity file cap ({MAX_IDENTITY_FILES}) reached; later identity files dropped"
+                        ));
                     }
                 }
                 "certificatefile" => {
                     if eff.certificate_files.len() < MAX_IDENTITY_FILES {
                         eff.certificate_files.push(option.value.clone());
+                    } else if !eff
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("certificate file cap"))
+                    {
+                        eff.warnings.push(format!(
+                            "certificate file cap ({MAX_IDENTITY_FILES}) reached; later certificate files dropped"
+                        ));
                     }
                 }
                 "localforward" | "remoteforward" | "dynamicforward" => {
@@ -778,7 +1033,8 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                             .push(format!("forward cap ({MAX_FORWARDS}) reached")),
                         None => eff.warnings.push(format!(
                             "line {}: malformed {key} '{}'",
-                            option.line, option.value
+                            option.line,
+                            note_safe(&option.value)
                         )),
                     }
                 }
@@ -803,12 +1059,35 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                 }
                 "forwardagent" => eff.forward_agent = Some(option.value.to_ascii_lowercase()),
                 _ => {
-                    eff.extras
-                        .entry(key.to_string())
-                        .or_insert_with(|| option.value.clone());
+                    if is_cumulative(key) {
+                        // SendEnv/SetEnv accumulate across every
+                        // occurrence (ssh_config(5)); first-wins
+                        // here silently dropped later lines.
+                        let entry = eff.extras.entry(key.to_string()).or_default();
+                        if entry.len() + option.value.len() + 1 <= 8192 {
+                            if !entry.is_empty() {
+                                entry.push(' ');
+                            }
+                            entry.push_str(&option.value);
+                        } else {
+                            eff.warnings.push(format!(
+                                "line {}: cumulative {key} value cap reached; line dropped",
+                                option.line
+                            ));
+                        }
+                    } else {
+                        eff.extras
+                            .entry(key.to_string())
+                            .or_insert_with(|| option.value.clone());
+                    }
                 }
             }
         }
+    }
+    if eff.warnings.len() > 512 {
+        eff.warnings.truncate(511);
+        eff.warnings
+            .push("further resolution warnings suppressed".into());
     }
     // Token expansion on the fields ssh expands it in.
     let (hostname, notes) = expand_tokens(
@@ -884,7 +1163,10 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
         }
     }
     if let Some(agent) = &eff.forward_agent {
-        if truthy(agent) {
+        // ForwardAgent also accepts an agent socket path,
+        // which enables forwarding exactly like `yes`.
+        let agent_path = agent.contains('/') || agent.contains('\\');
+        if truthy(agent) || agent_path {
             push(
                 Severity::Warning,
                 "agent-forwarding",
@@ -1019,13 +1301,26 @@ pub struct JumpHop {
 /// `ProxyCommand`/`LocalCommand`; when one is configured the
 /// plan says so in `blocked` and the caller must decide
 /// explicitly rather than the planner smuggling it in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts only, never argv values.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionPlan {
     pub target: EffectiveHost,
     pub hops: Vec<JumpHop>,
     pub argv: Vec<String>,
     pub risks: Vec<Risk>,
     pub blocked: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionPlan")
+            .field("target", &self.target)
+            .field("hops", &self.hops.len())
+            .field("argv", &self.argv.len())
+            .field("risks", &self.risks.len())
+            .field("blocked", &self.blocked.is_some())
+            .finish()
+    }
 }
 
 /// Parse one `ProxyJump` element: `[user@]host[:port]`.
@@ -1076,44 +1371,93 @@ pub fn plan_connection(
                 .to_string(),
         );
     }
-    // Walk the jump chain breadth-first from the target's
-    // ProxyJump list; each hop may itself declare jumps,
-    // which precede it (ssh connects outermost-first).
-    let mut pending: Vec<String> = match &target.proxy_jump {
-        Some(list) => list.split(',').map(str::to_string).collect(),
+    // Walk the jump chain depth-first, outermost first
+    // (proof21): a hop's own ProxyJump list precedes the hop
+    // itself, because ssh must connect through the outer
+    // hops to reach it. The previous breadth-first walk
+    // pushed each hop before processing its nested jumps,
+    // dialling nested chains in reverse.
+    let mut stack: Vec<(String, bool)> = match &target.proxy_jump {
+        Some(list) => list
+            .split(',')
+            .map(|e| (e.to_string(), false))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect(),
         None => Vec::new(),
     };
     let mut guard = 0usize;
-    while let Some(element) = pending.first().cloned() {
-        pending.remove(0);
-        guard += 1;
-        if guard > MAX_JUMP_HOPS || hops.len() >= MAX_JUMP_HOPS {
+    while let Some((element, expanded)) = stack.pop() {
+        let Some((user, host, port)) = parse_jump_element(&element) else {
+            return Err(format!(
+                "malformed ProxyJump element '{}'",
+                note_safe(&element)
+            ));
+        };
+        if !expanded {
+            guard += 1;
+            if guard > MAX_JUMP_HOPS {
+                return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
+            }
+            if chain.iter().any(|seen| seen == &host) {
+                return Err(format!("ProxyJump cycle through '{}'", note_safe(&host)));
+            }
+            chain.push(host.clone());
+            let hop_eff = resolve(config, &host, ctx);
+            if hop_eff.proxy_command.is_some() && blocked.is_none() {
+                blocked = Some(format!(
+                    "jump host '{host}' uses ProxyCommand; not planned into argv"
+                ));
+            }
+            stack.push((element, true));
+            if let Some(nested) = &hop_eff.proxy_jump {
+                for nested_element in nested.split(',').collect::<Vec<_>>().into_iter().rev() {
+                    stack.push((nested_element.to_string(), false));
+                }
+            }
+            continue;
+        }
+        if hops.len() >= MAX_JUMP_HOPS {
             return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
         }
-        let Some((user, host, port)) = parse_jump_element(&element) else {
-            return Err(format!("malformed ProxyJump element '{element}'"));
-        };
-        if chain.iter().any(|seen| seen == &host) {
-            return Err(format!("ProxyJump cycle through '{host}'"));
-        }
-        chain.push(host.clone());
         let hop_eff = resolve(config, &host, ctx);
-        if hop_eff.proxy_command.is_some() && blocked.is_none() {
-            blocked = Some(format!(
-                "jump host '{host}' uses ProxyCommand; not planned into argv"
-            ));
-        }
-        if let Some(nested) = &hop_eff.proxy_jump {
-            let mut nested: Vec<String> = nested.split(',').map(str::to_string).collect();
-            nested.extend(pending);
-            pending = nested;
-        }
-        hops.push(JumpHop {
+        let hop = JumpHop {
             alias: host,
             user: user.unwrap_or(hop_eff.user),
             hostname: hop_eff.hostname,
             port: port.unwrap_or(hop_eff.port),
+        };
+        // The -J list is comma-separated [user@]host[:port]:
+        // a resolved user/hostname carrying ',', '@', a lone
+        // ':' (port spoof) or whitespace would make ssh dial
+        // hops this plan never lists (proof round 10).
+        let bad_user = hop.user.chars().any(|c| {
+            matches!(c, ',' | '@' | ':')
+                || c.is_whitespace()
+                || c.is_control()
+                || crate::proof3::is_spoof_format(c)
         });
+        let host_body = hop
+            .hostname
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&hop.hostname);
+        let bad_host = hop.hostname.is_empty()
+            || hop.hostname.chars().any(|c| {
+                matches!(c, ',' | '@')
+                    || c.is_whitespace()
+                    || c.is_control()
+                    || crate::proof3::is_spoof_format(c)
+            })
+            || host_body.matches(':').count() == 1;
+        if bad_user || bad_host {
+            return Err(format!(
+                "jump host '{}' resolves to a user/hostname that cannot be written safely in a ProxyJump list",
+                note_safe(&hop.alias)
+            ));
+        }
+        hops.push(hop);
     }
     let risks = audit(&target);
     let mut argv: Vec<String> = vec!["ssh".into()];
@@ -1121,10 +1465,22 @@ pub fn plan_connection(
         let jump = hops
             .iter()
             .map(|h| {
-                if h.port == 22 {
-                    format!("{}@{}", h.user, h.hostname)
+                let user = if h.user.is_empty() {
+                    String::new()
                 } else {
-                    format!("{}@{}:{}", h.user, h.hostname, h.port)
+                    format!("{}@", h.user)
+                };
+                // Bracket a bare IPv6 hostname so the port
+                // suffix (or its absence) stays unambiguous.
+                let host = if h.hostname.contains(':') && !h.hostname.starts_with('[') {
+                    format!("[{}]", h.hostname)
+                } else {
+                    h.hostname.clone()
+                };
+                if h.port == 22 {
+                    format!("{user}{host}")
+                } else {
+                    format!("{user}{host}:{}", h.port)
                 }
             })
             .collect::<Vec<_>>()
@@ -1157,19 +1513,27 @@ pub fn plan_connection(
 }
 
 /// Content-light summary for agent/UI lists: counts and
-/// risk codes, no paths, no command text.
+/// risk codes, no paths, no command text. Forged plan
+/// fields are sanitised and bounded (proof 16): the
+/// summary is an agent/UI surface, not an escape echo.
 pub fn summary(plan: &ConnectionPlan) -> String {
-    let codes: Vec<&str> = plan.risks.iter().map(|r| r.code).collect();
+    let codes: Vec<String> = plan
+        .risks
+        .iter()
+        .take(16)
+        .map(|r| crate::host_osc::sanitize_host_text(r.code, 32))
+        .collect();
     format!(
-        "{} -> {}@{}:{} via {} hop(s), {} identit(y/ies), {} forward(s), risks [{}]{}",
-        plan.target.alias,
-        plan.target.user,
-        plan.target.hostname,
+        "{} -> {}@{}:{} via {} hop(s), {} identit(y/ies), {} forward(s), risks [{}{}]{}",
+        crate::host_osc::sanitize_host_text(&plan.target.alias, 64),
+        crate::host_osc::sanitize_host_text(&plan.target.user, 64),
+        crate::host_osc::sanitize_host_text(&plan.target.hostname, 64),
         plan.target.port,
         plan.hops.len(),
         plan.target.identity_files.len(),
         plan.target.forwards.len(),
         codes.join(", "),
+        if plan.risks.len() > 16 { ", ..." } else { "" },
         if plan.blocked.is_some() {
             "; BLOCKED: local command hook configured"
         } else {

@@ -4076,6 +4076,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn eject_resolves_usb_block_device_from_sysfs() {
         use crate::settings_backends::{CommandOutput, MockRunner};

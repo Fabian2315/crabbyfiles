@@ -182,12 +182,25 @@ pub fn prev_section_page(rows: &[OutlineRow], page: usize) -> Option<usize> {
 /// Case-insensitive substring search over outline titles; returns
 /// rows with their full path so same-named sections stay distinct.
 pub fn search_outline<'a>(rows: &'a [OutlineRow], query: &str) -> Vec<&'a OutlineRow> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    // Same case folding as document search (ß -> ss,
+    // ligatures, final sigma): "strasse" must find a
+    // "Straße" section, not only in page text.
+    let query = query.trim();
+    if query.is_empty() {
         return Vec::new();
     }
+    let options = crate::search::SearchOptions::default();
+    let (needle, _) = crate::search::normalize_mapped(query, options);
     rows.iter()
-        .filter(|r| r.title.to_lowercase().contains(&q))
+        .filter(|r| {
+            let (hay, _) = crate::search::normalize_mapped(&r.title, options);
+            let mut found = false;
+            crate::search::for_each_match(&hay, &needle, &mut |_| {
+                found = true;
+                false
+            });
+            found
+        })
         .collect()
 }
 
@@ -211,7 +224,7 @@ pub fn visible_rows<'a>(
                 if n > 0 {
                     key.push('\u{1f}');
                 }
-                key.push_str(title);
+                push_escaped_title(&mut key, title);
                 if collapsed.contains(&key) {
                     return false;
                 }
@@ -221,8 +234,28 @@ pub fn visible_rows<'a>(
         .collect()
 }
 
+/// Escape the separator (and the escape char) inside a
+/// title so a title containing `\u{1f}` cannot forge the
+/// collapse key of a deeper ancestor path.
+fn push_escaped_title(key: &mut String, title: &str) {
+    for c in title.chars() {
+        match c {
+            '\\' => key.push_str("\\\\"),
+            '\u{1f}' => key.push_str("\\u{1f}"),
+            _ => key.push(c),
+        }
+    }
+}
+
 pub fn collapse_key(row: &OutlineRow) -> String {
-    row.path.join("\u{1f}")
+    let mut key = String::new();
+    for (n, title) in row.path.iter().enumerate() {
+        if n > 0 {
+            key.push('\u{1f}');
+        }
+        push_escaped_title(&mut key, title);
+    }
+    key
 }
 
 /// Search hits grouped by page for the results panel, pages in
@@ -264,32 +297,21 @@ pub fn highlight_segments(
     if query.is_empty() {
         return (snippet.to_string(), String::new(), String::new());
     }
-    // Normalise both sides char by char (lowercase can
-    // expand a char: İ -> i + combining dot) and KMP-scan
-    // the normalised sequence, mapping the match back to
-    // whole original chars. This matches find_all's
-    // semantics (query "i" matches inside İ) and stays
-    // linear where the old per-position rescan was
-    // quadratic on a cap-length query over its snippet.
+    // Normalise both sides with document search's exact
+    // folding (lowercase expansion İ -> i + combining dot,
+    // ß/ẞ -> ss, ligatures, final sigma) and KMP-scan the
+    // normalised sequence, mapping the match back to whole
+    // original chars. Highlighting with plain lowercase
+    // reported no match for hits search itself found
+    // ("strasse" in "Straße"). Linear, where a per-position
+    // rescan was quadratic on a cap-length query.
     let orig: Vec<char> = snippet.chars().collect();
-    let mut hay: Vec<char> = Vec::new();
-    let mut map: Vec<usize> = Vec::new();
-    for (i, c) in orig.iter().enumerate() {
-        if case_sensitive {
-            hay.push(*c);
-            map.push(i);
-        } else {
-            for lc in c.to_lowercase() {
-                hay.push(lc);
-                map.push(i);
-            }
-        }
-    }
-    let needle: Vec<char> = if case_sensitive {
-        query.chars().collect()
-    } else {
-        query.chars().flat_map(char::to_lowercase).collect()
+    let options = crate::search::SearchOptions {
+        case_sensitive,
+        whole_word: false,
     };
+    let (hay, map) = crate::search::normalize_mapped(snippet, options);
+    let (needle, _) = crate::search::normalize_mapped(query, options);
     if needle.is_empty() || needle.len() > hay.len() {
         return (snippet.to_string(), String::new(), String::new());
     }
@@ -562,5 +584,365 @@ mod proof17_tests {
         );
         let (_, matched, _) = highlight_segments("xİy", "i\u{307}", false);
         assert_eq!(matched, "İ");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    fn row(path: &[&str]) -> OutlineRow {
+        OutlineRow {
+            title: path.last().unwrap().to_string(),
+            page: Some(0),
+            depth: path.len() - 1,
+            path: path.iter().map(|s| s.to_string()).collect(),
+            has_children: false,
+            end_page: None,
+        }
+    }
+    #[test]
+    fn proof21_collapse_key_separator_in_title_cannot_forge_ancestor() {
+        // A title containing the \u{1f} join separator forged
+        // the collapse key of a two-level ancestor path, so
+        // collapsing A>B also hid an unrelated section.
+        let parent = row(&["A", "B"]);
+        let child = row(&["A", "B", "C"]);
+        let forged = row(&["A\u{1f}B", "X"]);
+        let rows = vec![parent.clone(), child, forged];
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(collapse_key(&parent));
+        let visible: Vec<&str> = visible_rows(&rows, &collapsed)
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(visible, vec!["B", "X"]);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_highlight_folds_sharp_s_like_search() {
+        // Owed from proof21: search finds "strasse" in
+        // "Straße" (ß folds to ss); the snippet highlight
+        // must segment the same match, not report none.
+        let (before, matched, after) = highlight_segments("Die Straße ist lang", "strasse", false);
+        assert_eq!(
+            (before.as_str(), matched.as_str(), after.as_str()),
+            ("Die ", "Straße", " ist lang")
+        );
+        // And the reverse: query ß against an ss snippet.
+        let (_, matched, _) = highlight_segments("Die Strasse", "straße", false);
+        assert_eq!(matched, "Strasse");
+        // Ligatures and final sigma fold the same way.
+        let (_, matched, _) = highlight_segments("a ﬁle", "file", false);
+        assert_eq!(matched, "ﬁle");
+        let (_, matched, _) = highlight_segments("Σίσυφος", "σίσυφοσ", false);
+        assert_eq!(matched, "Σίσυφος");
+        // Case-sensitive search does not fold.
+        let (_, matched, _) = highlight_segments("Die Straße", "strasse", true);
+        assert!(matched.is_empty());
+    }
+    #[test]
+    fn proof24_outline_search_folds_sharp_s() {
+        let rows = outline_rows(
+            &[OutlineItem {
+                title: "Die Straße".into(),
+                page: Some(0),
+                depth: 0,
+                children: Vec::new(),
+            }],
+            1,
+        );
+        assert_eq!(search_outline(&rows, "strasse").len(), 1);
+        assert_eq!(search_outline(&rows, "STRASSE").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hostile_outline_tests {
+    use super::*;
+    use crate::scan::{decode_pdf_string, scan};
+
+    /// Minimal uncompressed PDF 1.4 builder with valid xref table.
+    /// Objects are 1-indexed (`objects[0]` is object `1 0 obj`).
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::from(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".as_slice());
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn base_catalog() -> Vec<Vec<u8>> {
+        vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ]
+    }
+
+    #[test]
+    fn outline_self_reference_next_and_first_terminate() {
+        // Self-referencing /Next on object 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 1 >>".to_vec());
+        objects
+            .push(b"<< /Title (SelfNext) /Parent 4 0 R /Next 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 1);
+        assert_eq!(s.outline[0].title, "SelfNext");
+        assert!(!s.complete);
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("revisits object 5")),
+            "unexpected error: {:?}",
+            s.error
+        );
+        let rows = outline_rows(&s.outline, s.page_objects.len());
+        assert_eq!(rows.len(), 1);
+
+        // Self-referencing /First on object 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 1 >>".to_vec());
+        objects.push(
+            b"<< /Title (SelfFirst) /Parent 4 0 R /First 5 0 R /Dest [3 0 R /Fit] >>".to_vec(),
+        );
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 1);
+        assert!(s.outline[0].children.is_empty());
+        assert!(!s.complete);
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("revisits object 5")),
+            "unexpected error: {:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn outline_next_child_parent_and_shared_node_cycles_terminate() {
+        // 2-node /Next cycle: 5 -> 6 -> 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 2 >>".to_vec());
+        objects.push(b"<< /Title (A) /Parent 4 0 R /Next 6 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        objects.push(b"<< /Title (B) /Parent 4 0 R /Next 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 2);
+        assert_eq!(s.outline[0].title, "A");
+        assert_eq!(s.outline[1].title, "B");
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("revisits object 5")));
+
+        // Child /First points back to parent: 5 -> First 6 -> First 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 2 >>".to_vec());
+        objects
+            .push(b"<< /Title (Parent) /Parent 4 0 R /First 6 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        objects
+            .push(b"<< /Title (Child) /Parent 5 0 R /First 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 1);
+        assert_eq!(s.outline[0].children.len(), 1);
+        assert!(s.outline[0].children[0].children.is_empty());
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("revisits object 5")));
+
+        // Shared DAG node: both 5 and 6 list 7 as /First.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 3 >>".to_vec());
+        objects.push(
+            b"<< /Title (Left) /Parent 4 0 R /First 7 0 R /Next 6 0 R /Dest [3 0 R /Fit] >>"
+                .to_vec(),
+        );
+        objects
+            .push(b"<< /Title (Right) /Parent 4 0 R /First 7 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        objects.push(b"<< /Title (Shared) /Parent 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        let mut flat = Vec::new();
+        OutlineItem::flatten(&s.outline, &mut flat);
+        assert_eq!(flat.len(), 3);
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("revisits object 7")));
+    }
+
+    #[test]
+    fn outline_depth_and_sibling_count_caps_are_enforced() {
+        // Depth cap: walk_outline stops when depth > 16 (keeps levels 0..=16 = 17 items).
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 22 >>".to_vec());
+        for i in 0..22u32 {
+            let num = 5 + i;
+            let first = if i < 21 {
+                format!(" /First {} 0 R", num + 1)
+            } else {
+                String::new()
+            };
+            objects.push(
+                format!("<< /Title (D{i}) /Parent 4 0 R /Dest [3 0 R /Fit]{first} >>").into_bytes(),
+            );
+        }
+        let s = scan(&build_pdf(&objects));
+        let mut flat = Vec::new();
+        OutlineItem::flatten(&s.outline, &mut flat);
+        assert_eq!(flat.len(), 17, "expected depths 0..=16 retained");
+        assert_eq!(flat.last().map(|o| o.depth), Some(16));
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("deeper than 16 levels")));
+
+        // Sibling count cap: walk_outline breaks when items.len() > 4096 (keeps 4097 entries).
+        let total = 4120u32;
+        let mut objects = base_catalog();
+        objects.push(format!("<< /Type /Outlines /First 5 0 R /Count {total} >>").into_bytes());
+        for i in 0..total {
+            let num = 5 + i;
+            let next = if i + 1 < total {
+                format!(" /Next {} 0 R", num + 1)
+            } else {
+                String::new()
+            };
+            objects.push(format!("<< /Title (S{i}) /Parent 4 0 R{next} >>").into_bytes());
+        }
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 4097, "expected >4096 cap at 4097 items");
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("more than 4096 entries")));
+    }
+
+    #[test]
+    fn outline_dangling_destinations_and_missing_refs() {
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 4 >>".to_vec());
+        objects.push(
+            b"<< /Title (BadPageRef) /Parent 4 0 R /Dest [999 0 R /Fit] /Next 6 0 R >>".to_vec(),
+        );
+        objects.push(
+            b"<< /Title (MissingNamed) /Parent 4 0 R /Dest /NoSuchDest /Next 7 0 R >>".to_vec(),
+        );
+        objects.push(
+            b"<< /Title (BadGoTo) /Parent 4 0 R /A << /S /GoTo /D [999 0 R /Fit] >> /Next 8 0 R >>"
+                .to_vec(),
+        );
+        objects.push(
+            b"<< /Title (MissingChild) /Parent 4 0 R /First 998 0 R /Next 997 0 R >>".to_vec(),
+        );
+
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 4);
+        assert!(s.outline.iter().all(|item| item.page.is_none()));
+        assert!(!s.complete);
+        let err = s.error.as_deref().unwrap_or("");
+        assert!(err.contains("object 998 is missing"), "err: {err:?}");
+        assert!(err.contains("object 997 is missing"), "err: {err:?}");
+
+        let rows = outline_rows(&s.outline, s.page_objects.len());
+        assert_eq!(rows.len(), 4);
+        assert_eq!(active_row(&rows, 0), None);
+        assert_eq!(next_section_page(&rows, 0), None);
+        assert_eq!(prev_section_page(&rows, 0), None);
+        assert_eq!(search_outline(&rows, "BadGoTo").len(), 1);
+    }
+
+    #[test]
+    fn outline_title_decoding_pdfdoc_utf16be_and_raw_bytes() {
+        // UTF-16BE with BOM (Latin-1 + CJK + surrogate pair emoji).
+        let utf16_cafe = [0xfe, 0xff, 0x00, b'C', 0x00, b'a', 0x00, b'f', 0x00, 0xe9];
+        assert_eq!(decode_pdf_string(&utf16_cafe), "Café");
+
+        let utf16_cjk = [0xfe, 0xff, 0x65, 0xe5, 0x67, 0x2c, 0x8a, 0x9e];
+        assert_eq!(decode_pdf_string(&utf16_cjk), "日本語");
+
+        // Odd trailing byte and lone high surrogate do not panic.
+        assert_eq!(decode_pdf_string(&[0xfe, 0xff, 0x00, b'A', 0x00]), "A");
+        assert_eq!(decode_pdf_string(&[0xfe, 0xff, 0xd8, 0x00]), "\u{fffd}");
+
+        // PDFDocEncoding / WinAnsi punctuation range.
+        let win_ansi = [
+            0x91, b'q', 0x92, b' ', 0x93, b'x', 0x94, b' ', 0x96, b' ', 0x97,
+        ];
+        assert_eq!(decode_pdf_string(&win_ansi), "‘q’ “x” – —");
+
+        // High raw byte (non-UTF-8 in isolation) decodes cleanly as Latin-1 char.
+        assert_eq!(decode_pdf_string(&[0xff, 0xfe, b'Z']), "\u{ff}\u{fe}Z");
+
+        // End-to-end through outline scan + outline_nav search.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 3 >>".to_vec());
+        objects.push(
+            b"<< /Title <FEFF00430061006600E9> /Parent 4 0 R /Dest [3 0 R /Fit] /Next 6 0 R >>"
+                .to_vec(),
+        );
+        objects.push(
+            b"<< /Title <93436861707465722031942097205365747570> /Parent 4 0 R /Dest [3 0 R /Fit] /Next 7 0 R >>"
+                .to_vec(),
+        );
+        objects.push(b"<< /Title (\xff\xfeRawTitle) /Parent 4 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert!(s.complete, "unexpected error: {:?}", s.error);
+        assert_eq!(s.outline.len(), 3);
+        assert_eq!(s.outline[0].title, "Café");
+        assert_eq!(s.outline[1].title, "“Chapter 1” — Setup");
+        assert!(s.outline[2].title.ends_with("RawTitle"));
+
+        let rows = outline_rows(&s.outline, s.page_objects.len());
+        assert_eq!(search_outline(&rows, "café").len(), 1);
+        assert_eq!(search_outline(&rows, "setup").len(), 1);
+    }
+
+    #[test]
+    fn outline_pdf_truncation_sweep_never_panics() {
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 2 >>".to_vec());
+        objects.push(
+            b"<< /Title <FEFF00480065006C006C006F> /Parent 4 0 R /First 6 0 R /Dest [3 0 R /Fit] >>"
+                .to_vec(),
+        );
+        objects.push(b"<< /Title (Nested) /Parent 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let pdf = build_pdf(&objects);
+        for len in 0..=pdf.len() {
+            let s = scan(&pdf[..len]);
+            let rows = outline_rows(&s.outline, s.page_objects.len());
+            let _ = active_row(&rows, 0);
+            let _ = breadcrumb(&rows, 0);
+            let _ = next_section_page(&rows, 0);
+            let _ = prev_section_page(&rows, 0);
+            let _ = search_outline(&rows, "hello");
+        }
     }
 }

@@ -419,49 +419,68 @@ pub mod mux_passthrough {
         (i == inner.len() - 1).then_some(InnerKind::Csi)
     }
 
-    /// Risk tag for a validated inner payload. OSC numbers
-    /// are read with checked arithmetic; an unparseable or
-    /// unknown OSC is [`Risk::Opaque`], never low.
+    /// Risk tag for a validated inner payload, read from
+    /// the shared VT classification (`crate::vt`) so the
+    /// passthrough gate cannot disagree with the replay
+    /// sanitiser about what a sequence does. (Proof round
+    /// 4: this used to be a local table in which *every*
+    /// CSI was Low — window ops, queries, DEC macro
+    /// invocation and printer control forwarded by
+    /// default — OSC 1337 copy capture was merely HostUi,
+    /// OSC 5522 merely Opaque, colour queries Low, and a
+    /// six-digit cap reclassified padded clipboard
+    /// commands.) An unparseable or unknown payload is
+    /// [`Risk::Opaque`], never low.
     pub fn inner_risk(inner: &[u8]) -> Risk {
         if classify_inner(inner).is_none() {
             return Risk::Opaque;
         }
-        if inner.len() < 2 || inner[0] != 0x1b {
-            return Risk::Low;
+        let report = crate::vt::scan(inner);
+        if report.sequences.len() != 1 || report.truncated_input {
+            return Risk::Opaque;
         }
-        match inner[1] {
-            b'[' => Risk::Low,
-            b']' => {
-                let mut number: u32 = 0;
-                let mut digits = 0usize;
-                for &b in &inner[2..] {
-                    if !b.is_ascii_digit() {
-                        break;
-                    }
-                    digits += 1;
-                    if digits > 6 {
-                        return Risk::Opaque;
-                    }
-                    number = match number
-                        .checked_mul(10)
-                        .and_then(|n| n.checked_add(u32::from(b - b'0')))
-                    {
-                        Some(n) => n,
-                        None => return Risk::Opaque,
-                    };
-                }
-                if digits == 0 {
-                    return Risk::Opaque;
-                }
-                match number {
-                    52 => Risk::Clipboard,
-                    0 | 1 | 2 | 6 | 7 | 8 | 9 | 22 | 99 | 777 | 1337 => Risk::HostUi,
-                    4 | 10 | 11 | 12 | 17 | 19 | 21 | 104 | 105 | 106 | 110 | 111 | 112 | 113
-                    | 114 | 115 | 116 | 117 | 118 | 119 => Risk::Low,
-                    _ => Risk::Opaque,
+        let seq = &report.sequences[0];
+        if seq.truncated {
+            return Risk::Opaque;
+        }
+        use crate::vt::SequenceKind as K;
+        match seq.kind {
+            K::Clipboard => Risk::Clipboard,
+            K::Text | K::Control | K::Sgr | K::Cursor | K::Edit | K::Color | K::Charset => {
+                Risk::Low
+            }
+            // EscapeOther is not display-only by default:
+            // DECSTR soft reset (CSI ! p) and DECALN
+            // (ESC # 8) live here. Only known-benign
+            // two-byte escapes forward (proof 12).
+            K::EscapeOther => {
+                if inner.len() == 2
+                    && inner[0] == 0x1b
+                    && matches!(
+                        inner[1],
+                        b'7' | b'8' | b'=' | b'>' | b'D' | b'E' | b'M' | b'H'
+                    )
+                {
+                    Risk::Low
+                } else {
+                    Risk::Opaque
                 }
             }
-            _ => Risk::Opaque,
+            K::Title
+            | K::Hyperlink
+            | K::WorkingDirectory
+            | K::ShellIntegration
+            | K::Notification
+            | K::Mode => Risk::HostUi,
+            K::Query
+            | K::Window
+            | K::HostCommand
+            | K::OscOther
+            | K::Dcs
+            | K::Apc
+            | K::StringOther
+            | K::InvalidBytes
+            | K::Malformed => Risk::Opaque,
         }
     }
 
@@ -2633,8 +2652,10 @@ mod tests {
             mux::inner_risk(b"\x1b]8;;https://x.invalid\x07"),
             mux::Risk::HostUi
         );
-        assert_eq!(mux::inner_risk(b"\x1b]10;?\x07"), mux::Risk::Low);
-        assert_eq!(mux::inner_risk(b"\x1b[?2026h"), mux::Risk::Low);
+        // A colour *query* elicits a response: opaque, not low (proof4).
+        assert_eq!(mux::inner_risk(b"\x1b]10;?\x07"), mux::Risk::Opaque);
+        // Mode sets are host state (proof4).
+        assert_eq!(mux::inner_risk(b"\x1b[?2026h"), mux::Risk::HostUi);
         assert_eq!(mux::inner_risk(b"\x1b]9999;zz\x07"), mux::Risk::Opaque);
         assert_eq!(mux::inner_risk(b"\x1b_Gi=1;AA\x1b\\"), mux::Risk::Opaque);
         assert_eq!(mux::inner_risk(b"not a sequence\x01"), mux::Risk::Opaque);
@@ -2649,9 +2670,19 @@ mod tests {
             mux::evaluate(&clip, &policy),
             mux::Decision::Deny(mux::Deny::Clipboard)
         );
+        // Mode sets are host state (proof4): denied by
+        // default, forwarded only under allow_host_ui.
         let sync = mux::encode(mux::MuxKind::Tmux, b"\x1b[?2026h").unwrap();
-        assert!(matches!(
+        assert_eq!(
             mux::evaluate(&sync, &policy),
+            mux::Decision::Deny(mux::Deny::HostUi)
+        );
+        let host_ui = mux::Policy {
+            allow_host_ui: true,
+            ..policy
+        };
+        assert!(matches!(
+            mux::evaluate(&sync, &host_ui),
             mux::Decision::Forward(_)
         ));
         let screen = mux::encode(mux::MuxKind::Screen, b"\x1b[?2026h").unwrap();
@@ -2688,7 +2719,13 @@ mod tests {
             mux::evaluate(&clip, &policy),
             mux::Decision::Forward(_)
         ));
+        // ?25h is a mode set: host UI, needs its own opt-in.
         let screen = mux::encode(mux::MuxKind::Screen, b"\x1b[?25h").unwrap();
+        assert_eq!(
+            mux::evaluate(&screen, &policy),
+            mux::Decision::Deny(mux::Deny::HostUi)
+        );
+        policy.allow_host_ui = true;
         assert!(matches!(
             mux::evaluate(&screen, &policy),
             mux::Decision::Forward(_)
@@ -2703,7 +2740,8 @@ mod tests {
         let nested = mux::unwrap_nested(&twice, 3).unwrap();
         assert_eq!(nested.depth(), 2);
         assert_eq!(nested.inner, inner);
-        assert_eq!(nested.risk(), mux::Risk::Low);
+        // Colour query elicits a response (proof4).
+        assert_eq!(nested.risk(), mux::Risk::Opaque);
         // Depth cap below the actual nesting refuses whole.
         assert!(mux::unwrap_nested(&twice, 1).is_none());
         assert!(mux::unwrap_nested(&twice, 0).is_none());

@@ -3,6 +3,17 @@
 Thanks for looking. This project is spec-driven, pure Rust, and
 built on our own engine; please read this before opening a PR.
 
+**Humans, LLM-assisted contributors, and LLM-only contributors
+(an agent pointed at this repo by its operator) are all welcome.**
+Start at https://crabbyfiles.com/contribute or read
+[`AGENTS.md`](AGENTS.md) — it has the fast path: pick an
+[`agent-ready`](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3Aagent-ready)
+issue in the app you use most, comment "claiming", fork, run the
+issue's verification commands, and open a PR disclosing your AI
+assistance level. Issues labelled `human-needed` need real
+hardware and are our scarcest resource. First response within
+48 hours; you and your agent are credited by name when merged.
+
 ## Ground rules
 
 - **Pure-Rust crates only, by exception.** The engine — UI,
@@ -68,8 +79,10 @@ agree your contributions are licensed under the same MIT terms.
 Start with `docs/GOOD_FIRST_ISSUES.md`: tester reports (real
 Windows/Mac/Wayland/Arch/Samba), translation review, docs, and
 scoped good-first-issues. Comment on an issue to claim it.
-Labels: `good first issue`, `help wanted`, `hacktoberfest`
-(in season), `testing-needed`, `translation`, `docs`.
+Labels: `agent-ready` (LLM-executable cold), `human-needed`
+(real hardware), `good first issue`, `help wanted`, per-app
+`app:<slug>`, `hacktoberfest` (in season), `testing-needed`,
+`translation`, `docs`.
 
 ## AI disclosure
 

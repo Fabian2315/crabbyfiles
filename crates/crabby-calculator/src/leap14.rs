@@ -204,6 +204,20 @@ fn normalise(
         let half = BigInt::one().shl(shift - 1)?;
         let cmp_half = dropped.cmp(&half);
         let dropped_nonzero = !dropped.is_zero() || sticky > 0;
+        // Sticky -1 with nothing dropped: the exact
+        // magnitude sits just below `kept` (a dominated
+        // opposite-sign addend). Directed rounding toward
+        // zero must step one ulp down in magnitude —
+        // returning `kept` itself put ceil(-1 + 2^-20) at
+        // exactly -1 instead of -255/256 at 8 bits.
+        let dec = dropped.is_zero()
+            && sticky < 0
+            && match mode {
+                FloatRounding::TowardZero => true,
+                FloatRounding::TowardPosInf => sign < 0,
+                FloatRounding::TowardNegInf => sign > 0,
+                FloatRounding::AwayFromZero | FloatRounding::NearestEven => false,
+            };
         let inc = match mode {
             FloatRounding::TowardZero => false,
             FloatRounding::AwayFromZero => dropped_nonzero,
@@ -212,11 +226,22 @@ fn normalise(
             FloatRounding::NearestEven => match cmp_half {
                 Ordering::Greater => true,
                 Ordering::Less => false,
-                Ordering::Equal => sticky > 0 || !kept.is_even(),
+                // Sticky -1 at exactly half is below half.
+                Ordering::Equal => sticky > 0 || (sticky == 0 && !kept.is_even()),
             },
         };
         let mut kept = kept;
         let mut exp = exp.checked_add(i32::try_from(shift).ok()?)?;
+        if dec {
+            if kept.bit_len() == prec && kept == BigInt::one().shl(prec - 1)? {
+                // One ulp below a power of two lives on the
+                // finer grid below it: 2^prec - 1 at exp - 1.
+                kept = BigInt::one().shl(prec)?.sub(&BigInt::one())?;
+                exp = exp.checked_sub(1)?;
+            } else {
+                kept = kept.sub(&BigInt::one())?;
+            }
+        }
         if inc {
             kept = kept.add(&BigInt::one())?;
             if kept.bit_len() > prec {
@@ -319,8 +344,13 @@ impl BigFloat {
     /// arithmetic before the single rounding.
     pub fn parse(text: &str, prec: usize, mode: FloatRounding) -> Option<BigFloat> {
         check_prec(prec)?;
+        // Cap before trimming: whitespace padding bypassed
+        // the length cap and was scanned unbounded.
+        if text.len() > MAX_FLOAT_PARSE_DIGITS + 32 {
+            return None;
+        }
         let text = text.trim();
-        if text.is_empty() || text.len() > MAX_FLOAT_PARSE_DIGITS + 32 {
+        if text.is_empty() {
             return None;
         }
         let (sign, rest) = match text.strip_prefix('-') {
@@ -353,12 +383,12 @@ impl BigFloat {
             return None;
         }
         let coeff = BigInt::parse_decimal(&digits)?;
-        if coeff.is_zero() {
-            return Self::zero(prec);
-        }
         let e10 = exp10.checked_sub(i32::try_from(frac_part.len()).ok()?)?;
         if e10.unsigned_abs() > MAX_FLOAT_DECIMAL_EXPONENT as u32 {
             return None;
+        }
+        if coeff.is_zero() {
+            return Self::zero(prec);
         }
         let signed = |m: BigInt| if sign < 0 { m.neg() } else { m };
         if e10 >= 0 {
@@ -442,24 +472,56 @@ impl BigFloat {
         if other.is_zero() {
             return self.round_to_at(prec, mode);
         }
-        // Order by exponent; a much smaller addend can only
-        // set the sticky flag (with sign), never a kept bit.
-        let (big, small) = if self.exp >= other.exp {
+        // Order by magnitude: the top-bit exponent is
+        // exp + prec (mantissas are normalised to prec
+        // bits), not exp alone. Comparing raw exponents
+        // treated a mixed-precision addend as a sticky bit
+        // even when it was many result ulps (128 at 8 bits
+        // plus 2^-8 at 2048 bits lost the 2^-8 entirely).
+        let top = |f: &BigFloat| f.exp as i64 + f.prec as i64;
+        let (big, small) = if top(self) >= top(other) {
             (self, other)
         } else {
             (other, self)
         };
-        let diff = (big.exp - small.exp) as usize;
-        if diff > prec + 2 {
+        if top(big) - top(small) > prec as i64 + 2 {
+            // A much smaller addend can only set the sticky
+            // flag (with sign), never a kept bit. Pad big to
+            // prec + 2 bits so normalise sees the guard bits
+            // (and the sticky) at the result precision.
             let sticky = if big.signum() == small.signum() {
                 1
             } else {
                 -1
             };
-            return normalise(big.mant.clone().shl(2)?, big.exp - 2, prec, mode, sticky);
+            let shift = prec + 2 - big.prec;
+            return normalise(
+                big.mant.clone().shl(shift)?,
+                big.exp.checked_sub(i32::try_from(shift).ok()?)?,
+                prec,
+                mode,
+                sticky,
+            );
         }
-        let mant = big.mant.clone().shl(diff)?.add(&small.mant)?;
-        normalise(mant, small.exp, prec, mode, 0)
+        // Align on the smaller exponent; the shift is
+        // bounded by the top-gap check above.
+        let (mant, exp) = if big.exp >= small.exp {
+            (
+                big.mant
+                    .clone()
+                    .shl((big.exp - small.exp) as usize)?
+                    .add(&small.mant)?,
+                small.exp,
+            )
+        } else {
+            (
+                big.mant
+                    .clone()
+                    .add(&small.mant.clone().shl((small.exp - big.exp) as usize)?)?,
+                big.exp,
+            )
+        };
+        normalise(mant, exp, prec, mode, 0)
     }
 
     /// Correctly rounded difference under `mode`.
@@ -580,10 +642,15 @@ impl BigFloat {
             };
         }
         // Refuse results whose exponent would leave range,
-        // estimated before doing the work.
-        let est = (n.unsigned_abs() as i64)
-            .checked_mul(self.exp.unsigned_abs() as i64 + self.prec as i64)?;
-        if est > MAX_FLOAT_EXPONENT as i64 {
+        // estimated before doing the work. The estimate
+        // uses the leading-bit position (exp + prec), not
+        // the precision itself: charging full precision per
+        // power refused 1^100000 and (1/2)^1000 at 2048-bit
+        // precision although both are exactly representable.
+        let lead = self.exp as i64 + self.prec as i64;
+        let log2_mag = lead.abs().max((lead - 1).abs());
+        let est = (n.unsigned_abs() as i64).checked_mul(log2_mag)?;
+        if est > MAX_FLOAT_EXPONENT as i64 + self.prec as i64 {
             return None;
         }
         let mut e = n.unsigned_abs();
@@ -677,6 +744,32 @@ impl BigFloat {
         } else {
             Some(v)
         }
+    }
+
+    /// `(mantissa, exponent)` with `self = mantissa *
+    /// 2^exponent` and `|mantissa|` in `[0.5, 1)` (zero maps
+    /// to `(0, 0)`): the value may lie far outside f64 range
+    /// although ratios of such pairs are representable.
+    pub(crate) fn frexp_pair(&self) -> (f64, i32) {
+        if self.is_zero() {
+            return (0.0, 0);
+        }
+        let rounded = match self.round_to(53.max(MIN_FLOAT_PRECISION), FloatRounding::NearestEven) {
+            Some(v) => v,
+            None => return (0.0, 0),
+        };
+        let shift = rounded.prec.saturating_sub(53);
+        let top = rounded.mant.abs().shr(shift).to_i128().unwrap_or(0);
+        let mantissa = (top as f64) / 9_007_199_254_740_992.0; // 2^53
+        let exponent = (rounded.exp as i64 + shift as i64 + 53) as i32;
+        (
+            if self.signum() < 0 {
+                -mantissa
+            } else {
+                mantissa
+            },
+            exponent,
+        )
     }
 
     /// Exact decimal rendering rounded half-even to
@@ -946,6 +1039,23 @@ impl Default for Tape {
     }
 }
 
+/// Neumaier-compensated adjoint accumulation: plain
+/// `adj += term` erased the true gradient of
+/// `1e308 a - 1e308 a + a` (1 - 1e308 + 1e308 read 0).
+fn accumulate_adjoint(adj: &mut [f64], comp: &mut [f64], index: usize, term: f64) -> Option<()> {
+    let total = adj[index] + term;
+    if !total.is_finite() {
+        return None;
+    }
+    if adj[index].abs() >= term.abs() {
+        comp[index] += (adj[index] - total) + term;
+    } else {
+        comp[index] += (term - total) + adj[index];
+    }
+    adj[index] = total;
+    fin(adj[index] + comp[index]).map(|_| ())
+}
+
 impl Tape {
     pub fn new() -> Tape {
         Tape {
@@ -1030,7 +1140,11 @@ impl Tape {
         if y == 0.0 {
             return None;
         }
-        self.binary(a, b, x / y, 1.0 / y, -x / (y * y))
+        // -(x/y)/y, not -x/(y*y): the squared denominator
+        // over/underflowed at extreme scales, zeroing or
+        // infinitising a representable derivative.
+        let q = x / y;
+        self.binary(a, b, q, 1.0 / y, -q / y)
     }
 
     pub fn neg(&mut self, a: Var) -> Option<Var> {
@@ -1057,7 +1171,24 @@ impl Tape {
         let x = self.value_of(a)?;
         fin(n)?;
         let value = x.powf(n);
-        let deriv = if n == 0.0 { 0.0 } else { n * x.powf(n - 1.0) };
+        // (n/x)·x^n, not n·x^(n-1): the latter overflowed
+        // through x^-1 for tiny x and n although the true
+        // derivative is ~1. The log form rescues the cases
+        // where the ratio or the value over/underflows
+        // before the product can cancel (x = 1e-200, n = 2:
+        // value underflows to 0, derivative is 2e-200).
+        let deriv = if n == 0.0 {
+            0.0
+        } else if x == 0.0 {
+            n * x.powf(n - 1.0)
+        } else {
+            let direct = (n / x) * value;
+            if direct != 0.0 && direct.is_finite() || x < 0.0 {
+                direct
+            } else {
+                n.signum() * (n.abs().ln() + (n - 1.0) * x.ln()).exp()
+            }
+        };
         self.unary(a, value, deriv)
     }
 
@@ -1068,7 +1199,20 @@ impl Tape {
             return None;
         }
         let value = x.powf(y);
-        self.binary(a, b, value, y * x.powf(y - 1.0), value * x.ln())
+        // (y/x)·x^y, not y·x^(y-1), for the same reason as
+        // pow_const; log form when the direct product
+        // over/underflows before cancelling.
+        let da = if y == 0.0 {
+            0.0
+        } else {
+            let direct = (y / x) * value;
+            if direct != 0.0 && direct.is_finite() {
+                direct
+            } else {
+                y.signum() * (y.abs().ln() + (y - 1.0) * x.ln()).exp()
+            }
+        };
+        self.binary(a, b, value, da, value * x.ln())
     }
 
     pub fn exp(&mut self, a: Var) -> Option<Var> {
@@ -1116,7 +1260,9 @@ impl Tape {
     pub fn tanh(&mut self, a: Var) -> Option<Var> {
         let x = self.value_of(a)?;
         let v = x.tanh();
-        self.unary(a, v, 1.0 - v * v)
+        // sech^2 via exp(-2|x|): 1 - v*v read 0 in the tail.
+        let e = (-2.0 * x.abs()).exp();
+        self.unary(a, v, 4.0 * e / (1.0 + e).powi(2))
     }
 
     /// Logistic sigmoid `1 / (1 + e^-x)`, stably evaluated.
@@ -1128,7 +1274,10 @@ impl Tape {
             let e = x.exp();
             e / (1.0 + e)
         };
-        self.unary(a, v, v * (1.0 - v))
+        // v*(1-v) via exp(-|x|)/(1+exp(-|x|))^2: the direct
+        // form read 0 once v rounded to 1 in the tail.
+        let e = (-x.abs()).exp();
+        self.unary(a, v, e / (1.0 + e).powi(2))
     }
 
     /// `|a|` with subgradient `sign(a)` (0 at the kink).
@@ -1148,12 +1297,12 @@ impl Tape {
     /// is the sigmoid.
     pub fn softplus(&mut self, a: Var) -> Option<Var> {
         let x = self.value_of(a)?;
-        let v = if x > 30.0 {
-            x
-        } else if x < -30.0 {
-            x.exp()
+        // log1p forms: the |x| > 30 shortcut dropped
+        // representable digits (softplus(31) - 31 ~ 3.4e-14).
+        let v = if x > 0.0 {
+            x + (-x).exp().ln_1p()
         } else {
-            (1.0 + x.exp()).ln()
+            x.exp().ln_1p()
         };
         let d = if x >= 0.0 {
             1.0 / (1.0 + (-x).exp())
@@ -1169,21 +1318,19 @@ impl Tape {
     fn adjoints(&self, output: Var) -> Option<Vec<f64>> {
         self.value_of(output)?;
         let mut adj = vec![0.0f64; self.nodes.len()];
+        let mut comp = vec![0.0f64; self.nodes.len()];
         adj[output.index] = 1.0;
         for i in (0..=output.index).rev() {
             let node = self.nodes[i];
-            let a = adj[i];
+            let a = adj[i] + comp[i];
             if a == 0.0 {
                 continue;
             }
             for &(parent, partial) in &node.parents[..node.n_parents] {
-                adj[parent] += a * partial;
-                if !adj[parent].is_finite() {
-                    return None;
-                }
+                accumulate_adjoint(&mut adj, &mut comp, parent, a * partial)?;
             }
         }
-        Some(adj)
+        Some(adj.iter().zip(&comp).map(|(a, c)| a + c).collect())
     }
 
     /// Gradient of `output` w.r.t. each of `inputs`, in
@@ -1224,23 +1371,28 @@ impl Tape {
             self.value_of(v)?;
         }
         let mut adj = vec![0.0f64; self.nodes.len()];
+        let mut comp = vec![0.0f64; self.nodes.len()];
         for (&o, &s) in outputs.iter().zip(seeds) {
-            adj[o.index] += s;
+            // Repeated outputs accumulate seeds here; a leaf
+            // has no parents for the sweep below to check.
+            accumulate_adjoint(&mut adj, &mut comp, o.index, s)?;
         }
         for i in (0..self.nodes.len()).rev() {
             let node = self.nodes[i];
-            let a = adj[i];
+            let a = adj[i] + comp[i];
             if a == 0.0 {
                 continue;
             }
             for &(parent, partial) in &node.parents[..node.n_parents] {
-                adj[parent] += a * partial;
-                if !adj[parent].is_finite() {
-                    return None;
-                }
+                accumulate_adjoint(&mut adj, &mut comp, parent, a * partial)?;
             }
         }
-        Some(inputs.iter().map(|v| adj[v.index]).collect())
+        Some(
+            inputs
+                .iter()
+                .map(|v| adj[v.index] + comp[v.index])
+                .collect(),
+        )
     }
 }
 
@@ -1945,7 +2097,9 @@ impl PrattCertificate {
         *budget -= 1;
         let p = self.prime;
         if p == 2 {
-            return self.factors.is_empty();
+            // The only primitive root mod 2 is 1; this used
+            // to accept any forged root.
+            return self.primitive_root == 1 && self.factors.is_empty();
         }
         if p < 3 || p % 2 == 0 || self.primitive_root < 2 || self.primitive_root >= p {
             return false;
@@ -2064,31 +2218,57 @@ const GAUSS_W: [f64; 4] = [
 /// gauss| error estimate)`. `None` if `f` is non-finite at
 /// any node.
 fn kronrod_panel<F: FnMut(f64) -> f64>(f: &mut F, a: f64, b: f64) -> Option<(f64, f64)> {
-    let mid = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
+    // Halve first: 0.5*(a+b) overflowed to inf on huge
+    // same-sign intervals, putting every node at inf.
+    let mid = a / 2.0 + b / 2.0;
+    let half = b / 2.0 - a / 2.0;
     let centre = f(mid);
     if !centre.is_finite() {
         return None;
     }
-    let mut kronrod = KRONROD_W[7] * centre;
-    let mut gauss = GAUSS_W[3] * centre;
+    let mut pairs = [(0.0f64, 0.0f64); 7];
+    let mut scale = centre.abs();
     for i in 0..7 {
         let dx = half * KRONROD_X[i];
-        let pair = f(mid - dx) + f(mid + dx);
-        if !pair.is_finite() {
+        let (lo, hi) = (f(mid - dx), f(mid + dx));
+        if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
+        scale = scale.max(lo.abs()).max(hi.abs());
+        pairs[i] = (lo, hi);
+    }
+    if scale == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    // Sum in units of the largest node value: pair sums
+    // overflowed before the (tiny) half-width could scale
+    // them back, refusing finite integrals.
+    let mut kronrod = KRONROD_W[7] * (centre / scale);
+    let mut gauss = GAUSS_W[3] * (centre / scale);
+    for i in 0..7 {
+        let pair = pairs[i].0 / scale + pairs[i].1 / scale;
         kronrod += KRONROD_W[i] * pair;
         if i % 2 == 1 {
             gauss += GAUSS_W[i / 2] * pair;
         }
     }
-    let kronrod = kronrod * half;
-    let gauss = gauss * half;
-    if kronrod.is_finite() && gauss.is_finite() {
-        Some((kronrod, (kronrod - gauss).abs()))
+    let value = mul3_ordered(kronrod, scale, half);
+    let error = mul3_ordered((kronrod - gauss).abs(), scale, half);
+    if value.is_finite() && error.is_finite() {
+        Some((value, error))
     } else {
         None
+    }
+}
+
+/// `a * b * c` multiplying by the smaller-magnitude factor
+/// first, so a huge/tiny factor pair does not over/underflow
+/// the intermediate when the product is representable.
+fn mul3_ordered(a: f64, b: f64, c: f64) -> f64 {
+    if b.abs() <= c.abs() {
+        (a * b) * c
+    } else {
+        (a * c) * b
     }
 }
 
@@ -2162,7 +2342,7 @@ pub fn gauss_kronrod<F: FnMut(f64) -> f64>(
     let mut total_error = error;
     while total_error > tol && panels.len() < MAX_KRONROD_PANELS {
         let worst = panels.pop()?;
-        let mid = 0.5 * (worst.a + worst.b);
+        let mid = worst.a / 2.0 + worst.b / 2.0;
         if mid <= worst.a || mid >= worst.b {
             // Cannot bisect further in f64; keep the panel
             // (with its value and error) and stop.
@@ -2185,8 +2365,20 @@ pub fn gauss_kronrod<F: FnMut(f64) -> f64>(
             error: re,
         });
     }
-    let value: f64 = panels.iter().map(|p| p.value).sum();
-    let error_estimate: f64 = panels.iter().map(|p| p.error).sum();
+    // Sum panel values in units of the largest: sequential
+    // accumulation overflowed before cancelling panels.
+    let panel_scale = panels.iter().fold(0.0f64, |m, p| m.max(p.value.abs()));
+    let value = if panel_scale == 0.0 {
+        0.0
+    } else {
+        panels.iter().map(|p| p.value / panel_scale).sum::<f64>() * panel_scale
+    };
+    let error_scale = panels.iter().fold(0.0f64, |m, p| m.max(p.error));
+    let error_estimate = if error_scale == 0.0 {
+        0.0
+    } else {
+        panels.iter().map(|p| p.error / error_scale).sum::<f64>() * error_scale
+    };
     if !value.is_finite() || !error_estimate.is_finite() {
         return None;
     }
@@ -2230,7 +2422,8 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
         });
     }
     let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
-    let half = 0.5 * (hi - lo);
+    // Halve first: hi - lo overflowed on opposite extremes.
+    let half = hi / 2.0 - lo / 2.0;
     let mut evaluations = 0usize;
     let mut previous: Option<f64> = None;
     let mut last_difference: Option<f64> = None;
@@ -2238,7 +2431,7 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
     for level in 0..MAX_TANH_SINH_LEVELS {
         // t in [-4, 4]: beyond that weights underflow.
         let n = (4.0 / step).ceil() as i64;
-        let mut sum = 0.0f64;
+        let mut terms: Vec<f64> = Vec::new();
         for k in -n..=n {
             let t = k as f64 * step;
             let z = std::f64::consts::FRAC_PI_2 * t.sinh();
@@ -2253,7 +2446,9 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
                 hi - half * (2.0 * e / (1.0 + e))
             };
             // dx/dt = half · (π/2 cosh t) · sech^2(z).
-            let weight = half * std::f64::consts::FRAC_PI_2 * t.cosh() * sech2 * step;
+            // Group the bounded factors first: half * pi/2 *
+            // cosh overflowed before sech^2 could shrink it.
+            let weight = (half * step) * (std::f64::consts::FRAC_PI_2 * t.cosh() * sech2);
             if weight == 0.0 {
                 continue;
             }
@@ -2265,10 +2460,20 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
                 }
                 return None;
             }
-            sum += weight * fx;
-            if !sum.is_finite() {
-                return None;
-            }
+            terms.push(weight * fx);
+        }
+        // Sum in units of the largest term so cancelling
+        // terms do not overflow the accumulation.
+        let term_scale = terms.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let sum = if term_scale == 0.0 {
+            0.0
+        } else if !term_scale.is_finite() {
+            return None;
+        } else {
+            terms.iter().map(|v| v / term_scale).sum::<f64>() * term_scale
+        };
+        if !sum.is_finite() {
+            return None;
         }
         if let Some(prev) = previous {
             let err = (sum - prev).abs();
@@ -2397,8 +2602,12 @@ impl YieldCurve {
             } else {
                 (0.0, 1.0)
             };
-            let fwd = -(self.discounts[n - 1].ln() - df0.ln()) / (self.tenors[n - 1] - t0);
-            return fin((self.discounts[n - 1].ln() - fwd * (t - self.tenors[n - 1])).exp());
+            // Log-space ratio form: forming the forward rate
+            // overflowed to inf at a subnormal tenor span and
+            // returned a zero discount factor.
+            let ln_last = self.discounts[n - 1].ln();
+            let w = (t - self.tenors[n - 1]) / (self.tenors[n - 1] - t0);
+            return fin((ln_last + (ln_last - df0.ln()) * w).exp());
         }
         let idx = self
             .tenors
@@ -2436,47 +2645,72 @@ impl YieldCurve {
         if years == 0 || years > MAX_CURVE_POINTS {
             return None;
         }
-        let mut annuity = 0.0f64;
+        // Annuity in units of the largest discount factor:
+        // 1e308 + 1e308 overflowed and the par rate read
+        // -0 instead of ~-1/2.
+        let mut discounts = Vec::with_capacity(years);
         for i in 1..=years {
-            annuity += self.discount(i as f64)?;
+            discounts.push(self.discount(i as f64)?);
         }
-        if annuity <= 0.0 {
+        let scale = discounts.iter().fold(0.0f64, |m, d| m.max(*d));
+        if scale <= 0.0 {
             return None;
         }
-        fin((1.0 - self.discount(years as f64)?) / annuity)
+        let annuity: f64 = discounts.iter().map(|d| d / scale).sum();
+        fin((1.0 / scale - discounts[years - 1] / scale) / annuity)
     }
 
     /// Present value of `(time_years, amount)` cash flows.
     pub fn present_value(&self, cash_flows: &[(f64, f64)]) -> Option<f64> {
+        self.present_value_bumped(cash_flows, 0.0)
+    }
+
+    /// PV with every zero rate shifted by `bump` (the
+    /// bumped discount factor is exactly
+    /// `DF(t) * exp(-bump * t)` under log-linear
+    /// interpolation and flat-forward extrapolation).
+    fn present_value_bumped(&self, cash_flows: &[(f64, f64)], bump: f64) -> Option<f64> {
         if cash_flows.len() > MAX_VAR_SAMPLES {
             return None;
         }
-        let mut pv = 0.0f64;
+        let mut terms = Vec::with_capacity(cash_flows.len());
         for &(t, amount) in cash_flows {
             if !amount.is_finite() {
                 return None;
             }
-            pv += amount * self.discount(t)?;
-            if !pv.is_finite() {
+            let df = self.discount(t)?;
+            // Group the bump factor with the amount first:
+            // exp(-bump*t) underflows to zero at huge tenors,
+            // which is only honest after the amount has had
+            // its chance to compensate.
+            let term = (amount * (-bump * t).exp()) * df;
+            if !term.is_finite() {
                 return None;
             }
+            terms.push(term);
         }
-        Some(pv)
+        // Sum in units of the largest term: sequential
+        // accumulation hit inf before a cancelling cash
+        // flow arrived.
+        let scale = terms.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale == 0.0 {
+            return Some(0.0);
+        }
+        fin(terms.iter().map(|v| v / scale).sum::<f64>() * scale)
     }
 
     /// Parallel DV01 of a cash-flow set: PV change for a
     /// +1bp parallel shift of zero rates (bump-and-reprice,
     /// signed: long cash flows lose value, so DV01 < 0).
     pub fn dv01(&self, cash_flows: &[(f64, f64)]) -> Option<f64> {
+        // Bump the cash flows directly instead of rebuilding
+        // a bumped curve: at tenor 1e308 the bumped knot
+        // underflowed to a zero discount factor and the
+        // rebuild refused, although a time-zero cash flow's
+        // DV01 is exactly 0.
         let base = self.present_value(cash_flows)?;
-        let bumped_knots: Vec<(f64, f64)> = self
-            .tenors
-            .iter()
-            .zip(&self.discounts)
-            .map(|(&t, &df)| (t, df * (-0.0001 * t).exp()))
-            .collect();
-        let bumped = YieldCurve::from_discounts(&bumped_knots)?;
-        fin(bumped.present_value(cash_flows)? - base)
+        let bumped = self.present_value_bumped(cash_flows, 0.0001)?;
+        fin(bumped - base)
     }
 }
 
@@ -2498,22 +2732,64 @@ pub fn normal_cdf_approx(z: f64) -> Option<f64> {
     fin(0.5 * (1.0 + erf))
 }
 
-/// Standard normal quantile by bisection on
-/// [`normal_cdf_approx`] (accurate to ~1e-6 in `z`).
+/// Standard normal quantile (Acklam's rational
+/// approximation, |error| ~1e-9 in `z` over the whole
+/// range). Bisection on [`normal_cdf_approx`] over a
+/// [-10, 10] bracket silently saturated in the tails:
+/// every p below ~1e-23 returned about -8.4..-10 dressed
+/// as the quantile, and the CDF approximation's absolute
+/// error swamps tail probabilities anyway.
 pub fn normal_quantile_approx(p: f64) -> Option<f64> {
     if !p.is_finite() || p <= 0.0 || p >= 1.0 {
         return None;
     }
-    let (mut lo, mut hi) = (-10.0f64, 10.0f64);
-    for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
-        if normal_cdf_approx(mid)? < p {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    fin(0.5 * (lo + hi))
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_690e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+    const P_LOW: f64 = 0.02425;
+    let tail = |q: f64| -> f64 {
+        let num = ((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5];
+        let den = (((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0;
+        num / den
+    };
+    let z = if p < P_LOW {
+        tail((-2.0 * p.ln()).sqrt())
+    } else if p > 1.0 - P_LOW {
+        -tail((-2.0 * (1.0 - p).ln()).sqrt())
+    } else {
+        let q = p - 0.5;
+        let r = q * q;
+        let num = (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q;
+        let den = ((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0;
+        num / den
+    };
+    fin(z)
 }
 
 fn check_returns(returns: &[f64], confidence: f64) -> Option<()> {
@@ -2543,12 +2819,22 @@ pub fn historical_var_es(returns: &[f64], confidence: f64) -> Option<(f64, f64)>
     let pos = confidence * (n - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = (lo + 1).min(n - 1);
-    let var = losses[lo] + (pos - lo as f64) * (losses[hi] - losses[lo]);
+    // Convex combination, not lo + frac*(hi-lo): the
+    // difference overflowed for opposite-extreme losses.
+    let frac = pos - lo as f64;
+    let var = losses[lo] * (1.0 - frac) + losses[hi] * frac;
     let tail: Vec<f64> = losses.iter().copied().filter(|l| *l >= var).collect();
     if tail.is_empty() {
         return None;
     }
-    let es = tail.iter().sum::<f64>() / tail.len() as f64;
+    // Mean in units of the largest tail loss: the raw sum
+    // overflowed before the division.
+    let tail_scale = tail.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let es = if tail_scale == 0.0 {
+        0.0
+    } else {
+        tail.iter().map(|v| v / tail_scale).sum::<f64>() / tail.len() as f64 * tail_scale
+    };
     Some((fin(var)?, fin(es)?))
 }
 
@@ -2602,9 +2888,22 @@ pub fn cornish_fisher_var_es(
         return None;
     }
     let var = -(mean + volatility * z_cf);
-    let (_, es_normal) = parametric_var_es(mean, volatility, confidence)?;
+    // Normal ES at zero mean, so the ES-VaR gap below is
+    // formed without cancelling a huge mean first.
+    let (_, es_normal) = parametric_var_es(0.0, volatility, confidence)?;
     let ratio = if z != 0.0 { z_cf / z } else { 1.0 };
-    let es = -mean + (es_normal + mean) * ratio;
+    let es = -mean + es_normal * ratio;
+    // Expansion breakdown: at extreme skewness the
+    // adjusted quantile crosses to the wrong side of zero
+    // (ratio < 0) and the scaled ES lands below VaR, both
+    // hugely negative. ES >= VaR for any loss
+    // distribution, so refuse rather than report the pair.
+    // es - var = es_normal·ratio + volatility·z_cf.
+    let gap = es_normal * ratio + volatility * z_cf;
+    let gap_scale = (es_normal * ratio).abs() + (volatility * z_cf).abs();
+    if gap < -1e-12 * gap_scale {
+        return None;
+    }
     Some((fin(var)?, fin(es)?))
 }
 
@@ -2617,23 +2916,32 @@ pub fn return_moments(returns: &[f64]) -> Option<(f64, f64, f64, f64)> {
     {
         return None;
     }
+    // Moments in units of the largest return: the raw sum
+    // overflowed for constant 1e308 returns and squared
+    // deviations underflowed at 1e-200 scale, reporting
+    // zero volatility/skew/kurtosis for a two-point series.
+    let scale = returns.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+    if scale == 0.0 {
+        return Some((0.0, 0.0, 0.0, 0.0));
+    }
     let n = returns.len() as f64;
-    let mean = returns.iter().sum::<f64>() / n;
-    let m2 = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n;
+    let mean_scaled = returns.iter().map(|r| (r / scale) / n).sum::<f64>();
+    let dev: Vec<f64> = returns.iter().map(|r| r / scale - mean_scaled).collect();
+    let m2 = dev.iter().map(|d| d * d).sum::<f64>() / n;
     if m2 < 0.0 || !m2.is_finite() {
         return None;
     }
-    let vol = m2.sqrt();
-    if vol == 0.0 {
-        return Some((mean, 0.0, 0.0, 0.0));
+    let mean = mean_scaled * scale;
+    if m2 == 0.0 {
+        return Some((fin(mean)?, 0.0, 0.0, 0.0));
     }
-    let m3 = returns.iter().map(|r| (r - mean).powi(3)).sum::<f64>() / n;
-    let m4 = returns.iter().map(|r| (r - mean).powi(4)).sum::<f64>() / n;
+    let m3 = dev.iter().map(|d| d.powi(3)).sum::<f64>() / n;
+    let m4 = dev.iter().map(|d| d.powi(4)).sum::<f64>() / n;
     Some((
         fin(mean)?,
-        fin(vol)?,
-        fin(m3 / vol.powi(3))?,
-        fin(m4 / m2.powi(2) - 3.0)?,
+        fin(m2.sqrt() * scale)?,
+        fin(m3 / m2.powf(1.5))?,
+        fin(m4 / (m2 * m2) - 3.0)?,
     ))
 }
 
@@ -2661,28 +2969,75 @@ pub fn portfolio_var_es(
     }
     for i in 0..n {
         for j in i + 1..n {
-            if (cov[i][j] - cov[j][i]).abs() > 1e-9 * (1.0 + cov[i][j].abs()) {
+            // Relative tolerance: the absolute 1e-9 floor
+            // certified grossly asymmetric tiny covariances.
+            let tol = 1e-9 * cov[i][j].abs().max(cov[j][i].abs());
+            if (cov[i][j] - cov[j][i]).abs() > tol {
                 return None;
             }
         }
     }
-    let port_mean: f64 = weights.iter().zip(mu).map(|(w, m)| w * m).sum();
-    // Σw and w'Σw.
-    let sigma_w: Vec<f64> = (0..n)
-        .map(|i| (0..n).map(|j| cov[i][j] * weights[j]).sum())
-        .collect();
-    let variance: f64 = weights.iter().zip(&sigma_w).map(|(w, s)| w * s).sum();
-    if !variance.is_finite() || variance < 0.0 {
+    // Scale weights and covariance separately: Sigma*w
+    // overflowed although the portfolio volatility was
+    // representable (w = 1e200, cov = 1e200, vol = 1e300).
+    let w_scale = weights.iter().fold(0.0f64, |m, w| m.max(w.abs()));
+    let cov_scale = cov
+        .iter()
+        .flat_map(|row| row.iter())
+        .fold(0.0f64, |m, c| m.max(c.abs()));
+    // Portfolio mean with cancelling terms summed in units
+    // of the largest term.
+    let mean_terms: Vec<f64> = weights.iter().zip(mu).map(|(w, m)| w * m).collect();
+    if mean_terms.iter().any(|t| !t.is_finite()) {
         return None;
     }
-    let vol = variance.sqrt();
+    let mean_scale = mean_terms.iter().fold(0.0f64, |m, t| m.max(t.abs()));
+    let port_mean = if mean_scale == 0.0 {
+        0.0
+    } else {
+        mean_terms.iter().map(|t| t / mean_scale).sum::<f64>() * mean_scale
+    };
+    if !port_mean.is_finite() {
+        return None;
+    }
+    if w_scale == 0.0 || cov_scale == 0.0 {
+        let (var, es) = parametric_var_es(port_mean, 0.0, confidence)?;
+        let components: Vec<f64> = (0..n).map(|i| -weights[i] * mu[i]).collect();
+        if components.iter().any(|c| !c.is_finite()) {
+            return None;
+        }
+        return Some((var, es, components));
+    }
+    let w_scaled: Vec<f64> = weights.iter().map(|w| w / w_scale).collect();
+    // (Sigma' w') in scaled units and w''Sigma'w'.
+    let sigma_w_scaled: Vec<f64> = (0..n)
+        .map(|i| (0..n).map(|j| (cov[i][j] / cov_scale) * w_scaled[j]).sum())
+        .collect();
+    let variance_scaled: f64 = w_scaled
+        .iter()
+        .zip(&sigma_w_scaled)
+        .map(|(w, s)| w * s)
+        .sum();
+    if !variance_scaled.is_finite() || variance_scaled < 0.0 {
+        return None;
+    }
+    // vol = w_scale * sqrt(cov_scale) * sqrt(variance_scaled)
+    let vol = mul3_ordered(w_scale, cov_scale.sqrt(), variance_scaled.sqrt());
+    if !vol.is_finite() {
+        return None;
+    }
     let (var, es) = parametric_var_es(port_mean, vol, confidence)?;
     let z = normal_quantile_approx(1.0 - confidence)?;
-    // Component VaR_i = -w_i·μ_i - z · w_i·(Σw)_i / σ_p.
+    // Component VaR_i = -w_i·μ_i - z · w_i·(Σw)_i / σ_p,
+    // with the marginal-volatility term in scaled units.
     let components: Vec<f64> = (0..n)
         .map(|i| {
-            let marginal_vol = if vol > 0.0 {
-                weights[i] * sigma_w[i] / vol
+            let marginal_vol = if variance_scaled > 0.0 {
+                mul3_ordered(
+                    w_scale,
+                    cov_scale.sqrt(),
+                    w_scaled[i] * sigma_w_scaled[i] / variance_scaled.sqrt(),
+                )
             } else {
                 0.0
             };
@@ -2710,20 +3065,28 @@ pub fn kupiec_lr(exceptions: usize, trials: usize, confidence: f64) -> Option<f6
     {
         return None;
     }
-    let p = 1.0 - confidence;
     let n = trials as f64;
     let x = exceptions as f64;
-    let log_lik = |prob: f64| -> f64 {
-        let mut ll = 0.0;
-        if x > 0.0 {
-            ll += x * prob.ln();
-        }
-        if n - x > 0.0 {
-            ll += (n - x) * (1.0 - prob).ln();
-        }
-        ll
-    };
-    let lr = -2.0 * (log_lik(p) - log_lik(x / n));
+    // Null log-likelihood from confidence directly:
+    // ln(1 - confidence) via log1p and ln(confidence)
+    // itself. Forming p = 1 - confidence first rounded to
+    // exactly 1 at subnormal confidence and ln(0) refused
+    // a finite statistic.
+    let mut ll_null = 0.0;
+    if x > 0.0 {
+        ll_null += x * (-confidence).ln_1p();
+    }
+    if n - x > 0.0 {
+        ll_null += (n - x) * confidence.ln();
+    }
+    let mut ll_alt = 0.0;
+    if x > 0.0 {
+        ll_alt += x * (x / n).ln();
+    }
+    if n - x > 0.0 {
+        ll_alt += (n - x) * ((n - x) / n).ln();
+    }
+    let lr = -2.0 * (ll_null - ll_alt);
     fin(lr.max(0.0))
 }
 
@@ -2905,7 +3268,10 @@ mod tests {
         assert!(bf("1", 64).div(&bf("0", 64)).is_none());
         assert!(bf("-1", 64).sqrt().is_none());
         assert!(bf("2", 64).pow_int(i32::MIN).is_none());
-        assert!(bf("2", 64).pow_int(100_000).is_none()); // exponent range
+        // 2^100000 is exactly representable (exponent within
+        // range); past the exponent cap refuses.
+        assert!(bf("2", 64).pow_int(100_000).is_some());
+        assert!(bf("2", 64).pow_int(100_001).is_none());
         assert!(bf("1", 64).to_decimal_string(100_000).is_none());
         // Subnormal f64 converts exactly.
         let sub = BigFloat::from_f64(5e-324, 64).unwrap();

@@ -2737,6 +2737,7 @@ mod tests {
         Secret::from_bytes(b"correct-horse-battery".to_vec()).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn sandbox_execution_writes_gpt_and_target_tree() {
         let manifest = parsed();
@@ -2856,6 +2857,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn sandbox_refusals_write_nothing() {
         let manifest = parsed();
@@ -2895,6 +2897,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn sandbox_refuses_unhashable_user_password_writing_nothing() {
         let manifest = parsed();
@@ -2974,6 +2977,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn partuuid_entry_bytes_match_outcome_fstab_and_grub() {
         let manifest = parsed();
@@ -3103,6 +3107,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_entry_conflicts_refuse_preflight() {
         let cases: [(fn(&mut ParsedManifest), &str); 7] = [
@@ -3161,6 +3166,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn invalid_fields_refuse_whole_run_pre_write() {
         let cases: [(fn(&mut ParsedManifest), &str); 8] = [
@@ -3197,6 +3203,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn special_and_world_writable_modes_refuse_pre_write() {
         assert_eq!(parse_mode("0000"), 0o000);
@@ -3313,6 +3320,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn checked_geometry_and_existing_partition_bounds() {
         // Overflow geometry refuses, never wraps.
@@ -3355,6 +3363,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_config_jobs_refuse_listing_them() {
         for missing in [
@@ -3411,6 +3420,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn image_smaller_than_sealed_disk_and_zero_machine_id_refuse() {
         // 600 GiB image, 700 GiB sealed disk: partitions fit
@@ -3444,6 +3454,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn journaled_execution_records_completed_journal() {
         use crate::install_journal::{JobPhase, JournalPhase};
@@ -3479,6 +3490,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn journaled_execution_refuses_existing_journal_untouched() {
         let manifest = parsed();
@@ -3524,6 +3536,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn journaled_preflight_refusal_leaves_no_journal() {
         let mut manifest = parsed();
@@ -3549,6 +3562,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn journaled_mid_run_failure_records_failed_job() {
         use crate::install_journal::{JobPhase, JournalPhase};
@@ -3622,6 +3636,7 @@ mod tests {
         (dir, image, root, journal_path, manifest)
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_after_mid_run_failure_completes_install() {
         use crate::install_journal::{JobPhase, JournalPhase};
@@ -3690,6 +3705,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_identity_mismatch_refuses_untouched() {
         let (dir, image, root, journal_path, manifest) = interrupted("resume-identity");
@@ -3749,6 +3765,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_completed_and_not_started_refuse() {
         let manifest = parsed();
@@ -3802,6 +3819,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_missing_and_corrupt_journal_refuse() {
         let manifest = parsed();
@@ -3842,6 +3860,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_skips_done_jobs_and_never_rewrites_done_partition() {
         use crate::install_journal::JournalPhase;
@@ -3912,6 +3931,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_manual_intervention_refuses_untouched() {
         let manifest = parsed();
@@ -3949,6 +3969,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resume_preflight_refusal_leaves_journal_untouched() {
         let (dir, image, root, journal_path, mut manifest) = interrupted("resume-preflight");
@@ -3972,6 +3993,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn tree_failure_leaves_image_untouched_and_states_partial_tree() {
         // A file entry with an over-long component fails
@@ -4135,6 +4157,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn manual_home_swap_bios_format_rules() {
         // A manual plan: existing ESP (never formatted),
@@ -4254,6 +4277,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn mutated_manifest_false_ready_shapes_refuse_preflight() {
         let cases: [(fn(&mut ParsedManifest), &str); 8] = [

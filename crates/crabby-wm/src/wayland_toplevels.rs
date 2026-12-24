@@ -267,29 +267,24 @@ impl WaylandGate {
         if spec.is_empty() {
             return Ok(gate);
         }
-        // Canonical tokens only (proof14, mirroring EWMH
-        // proof13): padding/case/aliases/empty/duplicate
-        // tokens are refused, never repaired into a grant.
-        let mut seen: Vec<&str> = Vec::new();
+        // Exact tokens only (proof170): empty/duplicate/padded/
+        // case-folded/alias tokens poison the whole gate spec.
         for token in spec.split(',') {
-            if seen.contains(&token) {
-                return Err(format!(
-                    "duplicate Wayland control capability {token:?} \
-                     (focus|state|workspace|close|all)"
-                ));
-            }
-            seen.push(token);
-            match token {
-                "focus" => gate.focus = true,
-                "state" => gate.state = true,
-                "workspace" => gate.workspace = true,
-                "close" => gate.close = true,
+            let slot = match token {
+                "focus" => &mut gate.focus,
+                "state" => &mut gate.state,
+                "workspace" => &mut gate.workspace,
+                "close" => &mut gate.close,
                 "all" => {
+                    if gate.focus || gate.state || gate.workspace {
+                        return Err("duplicate Wayland control capability \"all\"".into());
+                    }
                     gate.focus = true;
                     gate.state = true;
                     gate.workspace = true;
+                    continue;
                 }
-                "move" | "move_resize" | "moveresize" => {
+                "move" => {
                     return Err("Wayland foreign-toplevel has no move/resize request; \
                          there is no move capability to grant"
                         .into())
@@ -301,7 +296,11 @@ impl WaylandGate {
                          (focus|state|workspace|close|all)"
                     ));
                 }
+            };
+            if *slot {
+                return Err(format!("duplicate Wayland control capability {token:?}"));
             }
+            *slot = true;
         }
         Ok(gate)
     }
@@ -628,10 +627,13 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
     // Split a trailing :output:N off fullscreen specs; an
     // app_id selector may itself contain no ':' beyond the
     // app: prefix, so this stays unambiguous.
-    let action_lc = action.to_ascii_lowercase();
+    let action_lc = action;
     let (selector_spec, output) = match rest.rsplit_once(":output:") {
         Some((sel, n)) => {
-            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            if n.is_empty()
+                || !n.bytes().all(|b| b.is_ascii_digit())
+                || (n.len() > 1 && n.starts_with('0'))
+            {
                 return Err(err());
             }
             let n: usize = n.parse().map_err(|_| err())?;
@@ -643,13 +645,20 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
         if app.is_empty()
             || app.len() > 256
             || app.contains(':')
-            || app.chars().any(char::is_control)
+            || app.chars().any(|c| {
+                // Canonical extended set (proof105): a narrower
+                // list let filler/tag-spoofed app ids through.
+                c.is_control() || c.is_whitespace() || crate::rules::is_format_char(c)
+            })
         {
             return Err(err());
         }
         ToplevelSelector::AppId(app.to_string())
     } else {
-        if selector_spec.is_empty() || !selector_spec.bytes().all(|b| b.is_ascii_digit()) {
+        if selector_spec.is_empty()
+            || !selector_spec.bytes().all(|b| b.is_ascii_digit())
+            || (selector_spec.len() > 1 && selector_spec.starts_with('0'))
+        {
             return Err(err());
         }
         let index: usize = selector_spec.parse().map_err(|_| err())?;
@@ -658,8 +667,8 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
     if output.is_some() && action_lc != "fullscreen" {
         return Err(err());
     }
-    match action_lc.as_str() {
-        "activate" | "focus" => Ok(WaylandControlRequest::Activate(selector)),
+    match action_lc {
+        "activate" => Ok(WaylandControlRequest::Activate(selector)),
         "close" => Ok(WaylandControlRequest::Close(selector)),
         "maximize" => Ok(WaylandControlRequest::SetMaximized { selector, on: true }),
         "unmaximize" => Ok(WaylandControlRequest::SetMaximized {
@@ -667,7 +676,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
             on: false,
         }),
         "minimize" => Ok(WaylandControlRequest::SetMinimized { selector, on: true }),
-        "unminimize" | "restore" => Ok(WaylandControlRequest::SetMinimized {
+        "unminimize" => Ok(WaylandControlRequest::SetMinimized {
             selector,
             on: false,
         }),
@@ -697,35 +706,31 @@ pub enum WorkspaceSelector {
 
 impl WorkspaceSelector {
     pub fn parse(spec: &str) -> Result<WorkspaceSelector, String> {
-        let spec = spec.trim();
-        if spec.is_empty() || spec.len() > 256 || spec.chars().any(char::is_control) {
-            let shown: String = spec.chars().take(80).collect();
-            return Err(format!(
-                "bad workspace selector {shown:?} (index or name/id)"
-            ));
+        // No silent trim: " work" is not the workspace "work",
+        // and signed/leading-zero numbers are not indices (nor
+        // names that could shadow one).
+        let bad = |s: &str| {
+            let shown: String = s.chars().take(80).collect();
+            format!("bad workspace selector {shown:?} (index or name/id)")
+        };
+        if spec.is_empty()
+            || spec.len() > 256
+            || spec.trim() != spec
+            || spec
+                .chars()
+                .any(|c| c.is_control() || crate::rules::is_format_char(c))
+        {
+            return Err(bad(spec));
         }
-        // Canonical index only (proof16): a signed or
-        // leading-zero numeric spelling is ambiguous with
-        // a workspace named that, so refuse it rather than
-        // adopting it as an enumeration index.
-        let numeric = spec
-            .strip_prefix('+')
-            .unwrap_or(spec)
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            && !spec.is_empty();
-        if numeric {
-            if spec.starts_with('+') || (spec.len() > 1 && spec.starts_with('0')) {
-                return Err(format!(
-                    "bad workspace selector {spec:?} (index or name/id)"
-                ));
+        if spec.bytes().all(|b| b.is_ascii_digit()) {
+            if spec.len() > 1 && spec.starts_with('0') {
+                return Err(bad(spec));
             }
-            if let Ok(index) = spec.parse::<usize>() {
-                return Ok(WorkspaceSelector::Index(index));
-            }
-            return Err(format!(
-                "bad workspace selector {spec:?} (index or name/id)"
-            ));
+            let index: usize = spec.parse().map_err(|_| bad(spec))?;
+            return Ok(WorkspaceSelector::Index(index));
+        }
+        if spec.starts_with('+') || spec.starts_with('-') {
+            return Err(bad(spec));
         }
         Ok(WorkspaceSelector::Name(spec.to_string()))
     }
@@ -2396,8 +2401,9 @@ impl WaylandWm {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -2966,8 +2972,7 @@ mod tests {
         use std::path::PathBuf;
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
-            let dir = std::env::temp_dir()
-                .join(format!("crabby-wm-wayland-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("cb-wmt-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-0");
@@ -3252,9 +3257,10 @@ mod proof_tests {
 
     #[test]
     fn specs_are_bounded_and_case_consistent() {
-        // Fullscreen action case must not break :output: parsing.
+        // Exact action grammar (proof170): case variants refused.
+        assert!(parse_cli_spec("FULLSCREEN:0:output:1").is_err());
         assert_eq!(
-            parse_cli_spec("FULLSCREEN:0:output:1").unwrap(),
+            parse_cli_spec("fullscreen:0:output:1").unwrap(),
             WaylandControlRequest::SetFullscreen {
                 selector: ToplevelSelector::Index(0),
                 on: true,
@@ -3271,7 +3277,7 @@ mod proof_tests {
         // Signed / padded indices are not enumeration indices.
         assert!(parse_cli_spec("activate:+1").is_err());
         assert!(parse_cli_spec("activate: 1").is_err());
-        assert!(parse_cli_spec("activate:01").is_ok());
+        assert!(parse_cli_spec("activate:01").is_err()); // proof170 canonical index
     }
 
     #[test]
@@ -3646,6 +3652,78 @@ mod proof2_tests {
             },
         );
         assert_eq!(wm.workspaces.len(), before);
+    }
+    #[test]
+    fn proof62_selectors_canonical_and_format_free() {
+        for bad in [
+            "activate:+1",
+            "activate:app:org\u{202e}.x",
+            "activate:app:org x",
+            "fullscreen:0:output:+1",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(WorkspaceSelector::parse("+1").is_err());
+        assert!(WorkspaceSelector::parse(" work").is_err());
+        assert!(WorkspaceSelector::parse("wo\u{202e}rk").is_err());
+        assert_eq!(
+            WorkspaceSelector::parse("0").unwrap(),
+            WorkspaceSelector::Index(0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_selector_format_spoof_refused() {
+        for bad in [
+            "activate:app:org\u{115f}x",
+            "activate:app:org\u{180b}x",
+            "close:app:a\u{e0041}b",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(WorkspaceSelector::parse("wo\u{1d173}rk").is_err());
+        assert!(WorkspaceSelector::parse("wo\u{2800}rk").is_err());
+        assert!(parse_cli_spec("activate:app:org.example.App").is_ok());
+        assert!(WorkspaceSelector::parse("work").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_wayland_gate_cli_selector_exact() {
+        for bad in [
+            " focus",
+            "FOCUS",
+            "desktop",
+            "focus,,close",
+            "focus,focus",
+            "all,focus",
+            "focus,all",
+            ",focus",
+            "focus,",
+            "focus, close",
+        ] {
+            assert!(WaylandGate::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(WaylandGate::parse("all,close").is_ok());
+        for bad in [
+            "FULLSCREEN:0",
+            "focus:0",
+            "restore:0",
+            "activate:01",
+            "fullscreen:0:output:01",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["01", "00"] {
+            assert!(WorkspaceSelector::parse(bad).is_err(), "{bad:?}");
+        }
     }
 }
 

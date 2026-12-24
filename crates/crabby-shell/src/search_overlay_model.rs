@@ -346,15 +346,18 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
     // <=256 chars by `search`, but this is a public helper —
     // a hostile title must not make highlighting quadratic
     // over megabytes. Ranges past the cap are simply absent.
-    // Fold per original char with an index map: expansions
-    // (ß->ss) must report original-title indices, not
-    // folded-string indices past the end of the title.
+    // Fold with a map back to original char indices: folding
+    // expands (`ß` -> `ss`, `œ` -> `oe`) and contracts
+    // (combining marks), so folded indices are not title
+    // indices — using them directly highlighted the wrong
+    // letters and could run past the end of the title.
+    let title_chars: Vec<char> = title.chars().take(1024).collect();
     let mut folded: Vec<char> = Vec::new();
-    let mut origin: Vec<usize> = Vec::new();
-    for (i, c) in title.chars().take(1024).enumerate() {
+    let mut map: Vec<usize> = Vec::new();
+    for (idx, c) in title_chars.iter().enumerate() {
         for fc in fold(&c.to_string()).chars() {
             folded.push(fc);
-            origin.push(i);
+            map.push(idx);
         }
     }
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -365,7 +368,16 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
         }
         for start in 0..=(folded.len() - needle.len()) {
             if folded[start..start + needle.len()] == needle[..] {
-                ranges.push((origin[start], origin[start + needle.len() - 1] + 1));
+                let orig_start = map[start];
+                let mut orig_end = map[start + needle.len() - 1] + 1;
+                // Include combining marks on the last matched
+                // letter, so the accent highlights with it.
+                while title_chars.get(orig_end).is_some_and(|c| {
+                    matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}')
+                }) {
+                    orig_end += 1;
+                }
+                ranges.push((orig_start, orig_end));
             }
         }
     }
@@ -1713,5 +1725,35 @@ mod proof12_tests {
             "extreme delta panicked/wrapped"
         );
         assert!(overlay.move_selection(&c, 0, isize::MAX).is_some());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief1541_highlight_ranges_address_original_title() {
+        // Fold expansions (ß -> ss) must not push highlight
+        // ranges past the end of the title or onto the wrong
+        // letters: ranges address the original title.
+        assert_eq!(highlight_ranges("Straße", "strasse"), vec![(0, 6)]);
+        assert_eq!(highlight_ranges("Straße", "sse"), vec![(4, 6)]);
+        assert_eq!(highlight_ranges("Æsop", "aesop"), vec![(0, 4)]);
+        assert_eq!(highlight_ranges("Œuvre", "oeuvre"), vec![(0, 5)]);
+        // Decomposed accents fold like composed ones.
+        assert_eq!(highlight_ranges("Cafe\u{301} Menu", "cafe"), vec![(0, 5)]);
+        let corpus = SearchCorpus {
+            installed_apps: vec![InstalledApp {
+                id: "app:resume".into(),
+                name: "Re\u{301}sume\u{301} Builder".into(),
+                keywords: String::new(),
+            }],
+            ..SearchCorpus::default()
+        };
+        let groups = search(&corpus, "resume", SearchFilter::All, 0);
+        assert!(
+            groups.iter().any(|g| !g.results.is_empty()),
+            "decomposed title must be findable: {groups:?}"
+        );
     }
 }

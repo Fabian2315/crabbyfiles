@@ -60,6 +60,18 @@ fn normalize_rotation(rotation: u64) -> u16 {
 /// drops empty/whitespace-only and overlong paths, and a
 /// non-UTF8 path would be written lossily (display) and
 /// reload as a different file.
+/// The zoom that reloads: custom scales clamp to the
+/// renderable range, invalid ones read as actual size.
+fn canonical_zoom(zoom: crate::view::ZoomMode) -> crate::view::ZoomMode {
+    match zoom {
+        crate::view::ZoomMode::Custom(s) if s.is_finite() && s > 0.0 => {
+            crate::view::ZoomMode::Custom(s.clamp(crate::view::MIN_SCALE, crate::view::MAX_SCALE))
+        }
+        crate::view::ZoomMode::Custom(_) => crate::view::ZoomMode::ActualSize,
+        other => other,
+    }
+}
+
 fn path_loadable(path: &Path) -> bool {
     match path.to_str() {
         Some(s) => !s.trim().is_empty() && s.chars().count() <= 4096,
@@ -94,9 +106,17 @@ impl RecentFiles {
                 title,
                 last_page,
                 opened_unix,
-                zoom: previous.as_ref().and_then(|e| e.zoom),
-                rotation: previous.as_ref().map(|e| e.rotation).unwrap_or(0),
-                tab: previous.and_then(|e| e.tab),
+                // Canonicalise like set_reading_state: a
+                // forged previous entry must not poison the
+                // reopened one into a state save() refuses.
+                zoom: previous.as_ref().and_then(|e| e.zoom).map(canonical_zoom),
+                rotation: previous
+                    .as_ref()
+                    .map(|e| normalize_rotation(e.rotation as u64))
+                    .unwrap_or(0),
+                tab: previous
+                    .and_then(|e| e.tab)
+                    .map(|t| t.chars().take(64).collect()),
             },
         );
         self.entries.truncate(MAX_RECENT);
@@ -123,15 +143,7 @@ impl RecentFiles {
             // the stored zoom is the one that reloads (a
             // NaN custom zoom used to reload as actual size,
             // 100x as the 8x cap, silently).
-            e.zoom = Some(match zoom {
-                crate::view::ZoomMode::Custom(s) if s.is_finite() && s > 0.0 => {
-                    crate::view::ZoomMode::Custom(
-                        s.clamp(crate::view::MIN_SCALE, crate::view::MAX_SCALE),
-                    )
-                }
-                crate::view::ZoomMode::Custom(_) => crate::view::ZoomMode::ActualSize,
-                other => other,
-            });
+            e.zoom = Some(canonical_zoom(zoom));
             e.rotation = normalize_rotation(rotation as u64);
             e.tab = tab.map(|t| t.chars().take(64).collect());
         }
@@ -313,8 +325,11 @@ impl RecentFiles {
 /// conventions (no registry, plain files).
 fn env_nonempty(name: &str) -> Option<std::ffi::OsString> {
     // An empty XDG_CONFIG_HOME/HOME/APPDATA is unset per
-    // spec, not a relative config root.
-    std::env::var_os(name).filter(|v| !v.is_empty())
+    // spec, not a relative config root. A relative value
+    // is invalid too (XDG basedir spec): honouring it
+    // would scatter reading history into whatever
+    // directory the app happened to launch from.
+    std::env::var_os(name).filter(|v| Path::new(v).is_absolute())
 }
 
 pub fn default_recent_path() -> PathBuf {
@@ -569,5 +584,31 @@ mod proof17_tests {
         let mut r = RecentFiles::new();
         r.record(path, "X".into(), 0, 1);
         assert!(r.entries.is_empty(), "non-UTF8 path recorded lossily");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_record_canonicalises_forged_reading_state() {
+        // A forged previous entry (public fields) must not
+        // poison the reopened entry into a state save()
+        // refuses wholesale.
+        let mut r = RecentFiles::new();
+        r.entries.push(RecentEntry {
+            path: PathBuf::from("/a/x.pdf"),
+            title: "X".into(),
+            last_page: 0,
+            opened_unix: 1,
+            zoom: Some(crate::view::ZoomMode::Custom(f32::NAN)),
+            rotation: 45,
+            tab: Some("t".repeat(500)),
+        });
+        r.record(PathBuf::from("/a/x.pdf"), "X".into(), 2, 10);
+        let e = &r.entries[0];
+        assert_eq!(e.zoom, Some(crate::view::ZoomMode::ActualSize));
+        assert_eq!(e.rotation, 0);
+        assert!(e.tab.as_ref().unwrap().chars().count() <= 64);
     }
 }

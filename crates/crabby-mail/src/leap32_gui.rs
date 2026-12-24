@@ -27,15 +27,16 @@ pub(crate) enum Leap32Dialog {
 // ---------- sidebar doors (compact row under Leap-31) ----------
 
 pub(crate) fn leap32_door_rects(app: &App, l: &Layout) -> [Rect; 4] {
+    let m = sidebar_metrics(app, l);
     let certs = certs_btn_rect(app, l);
-    let y = certs.bottom() + 3.0;
+    let y = certs.bottom() + m.mini_gap;
     let total_w = certs.width() * 3.0 + 16.0;
     let bw = (total_w - 18.0) / 4.0;
     [
-        Rect::new(certs.x(), y, bw, 17.0),
-        Rect::new(certs.x() + bw + 6.0, y, bw, 17.0),
-        Rect::new(certs.x() + 2.0 * (bw + 6.0), y, bw, 17.0),
-        Rect::new(certs.x() + 3.0 * (bw + 6.0), y, bw, 17.0),
+        Rect::new(certs.x(), y, bw, m.mini_h),
+        Rect::new(certs.x() + bw + 6.0, y, bw, m.mini_h),
+        Rect::new(certs.x() + 2.0 * (bw + 6.0), y, bw, m.mini_h),
+        Rect::new(certs.x() + 3.0 * (bw + 6.0), y, bw, m.mini_h),
     ]
 }
 
@@ -82,7 +83,7 @@ pub(crate) fn draw_leap32_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(&label, 9.5, btn.width() - 4.0),
             btn.center().x,
-            btn.y() + 12.0,
+            btn.y() + btn.height() - 5.0,
             9.5,
             NAVY_TEXT,
         );
@@ -654,6 +655,30 @@ pub(crate) fn draw_leap32_dialog(app: &App, text: &Text, p: &mut Painter, w: f32
                     ),
                     "account".into(),
                     diag.reachability.contains("failed"),
+                ));
+                // IMAP session profile (RFC 9051/8508/9738):
+                // seeded profile for the demo mailbox, honest
+                // "after next sync" for a real account (the
+                // live profile rides the cycle summary).
+                let session_detail = if diag.reachability.contains("demo") {
+                    let caps: Vec<String> =
+                        ["IMAP4REV1", "IMAP4REV2", "REPLACE", "MESSAGELIMIT=1000"]
+                            .iter()
+                            .map(|c| c.to_string())
+                            .collect();
+                    format!(
+                        "{} (demo seed)",
+                        crate::imap_rev2::session_profile(&caps, &["IMAP4REV2".to_string()])
+                            .summary()
+                    )
+                } else {
+                    "recorded after next sync (rev1/rev2, atomic replace, message limits)".into()
+                };
+                rows.push((
+                    "IMAP session".into(),
+                    session_detail,
+                    "session".into(),
+                    false,
                 ));
                 rows.push((
                     "Quota".into(),
