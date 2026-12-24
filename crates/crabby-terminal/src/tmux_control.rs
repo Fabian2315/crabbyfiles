@@ -89,7 +89,7 @@ impl Id {
 }
 
 /// One parsed control-mode line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Notification {
     /// `%begin <time> <number> <flags>` — flags bit 0: the
     /// command came from this client.
@@ -187,6 +187,68 @@ pub enum Notification {
     },
     /// A line inside a command block (not a notification).
     BlockLine(String),
+}
+
+// Debug carries kinds/ids/lengths only: output data,
+// block lines, messages and names are pane content
+// (proof 17).
+impl std::fmt::Debug for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut dbg = f.debug_struct("Notification");
+        dbg.field("kind", &self.name());
+        match self {
+            Notification::Output { pane, data, .. }
+            | Notification::ExtendedOutput { pane, data, .. } => {
+                dbg.field("pane", pane).field("data_len", &data.len());
+            }
+            Notification::BlockLine(text) | Notification::Message { text } => {
+                dbg.field("text_len", &text.len());
+            }
+            Notification::WindowRenamed { window, name }
+            | Notification::UnlinkedWindowRenamed { window, name } => {
+                dbg.field("window", window).field("name_len", &name.len());
+            }
+            Notification::LayoutChange { window, layout } => {
+                dbg.field("window", window)
+                    .field("layout_len", &layout.len());
+            }
+            Notification::SessionChanged { session, name } => {
+                dbg.field("session", session).field("name_len", &name.len());
+            }
+            Notification::Exit { reason } => {
+                dbg.field("reason_len", &reason.as_ref().map(|r| r.len()));
+            }
+            _ => {}
+        }
+        dbg.finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CommandBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandBlock")
+            .field("number", &self.number)
+            .field("from_client", &self.from_client)
+            .field("ok", &self.ok)
+            .field("lines", &self.lines.len())
+            .field("dropped_lines", &self.dropped_lines)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ControlState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlState")
+            .field("windows", &self.windows.len())
+            .field("paused_panes", &self.paused_panes.len())
+            .field("has_session", &self.session.is_some())
+            .field("exited", &self.exited)
+            .field("in_block", &self.open_block.is_some())
+            .field("completed_blocks", &self.completed_blocks)
+            .field("failed_blocks", &self.failed_blocks)
+            .field("violations", &self.violations)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Notification {
@@ -496,7 +558,7 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
 }
 
 /// A completed command block.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandBlock {
     pub number: u64,
     pub from_client: bool,
@@ -507,7 +569,7 @@ pub struct CommandBlock {
 }
 
 /// Client-side control-mode state tracker.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ControlState {
     pub windows: BTreeSet<Id>,
     pub paused_panes: BTreeSet<Id>,
@@ -542,7 +604,19 @@ impl ControlState {
             // output except the matching %end/%error: output
             // that merely looks like a notification (%exit,
             // %window-add, a nested %begin) must not dispatch.
-            let notification = parse_line(line)?;
+            // Malformed notification-looking output is output
+            // too, not a protocol error that desyncs the
+            // caller (proof 17): only a well-formed
+            // %end/%error is even parsed as a terminator.
+            let notification = match parse_line(line) {
+                Ok(n) => n,
+                Err(_) => {
+                    let text = line.strip_suffix('\r').unwrap_or(line);
+                    return Ok(self.apply(Notification::BlockLine(
+                        text.chars().take(MAX_NAME_CHARS * 4).collect(),
+                    )));
+                }
+            };
             return Ok(match notification {
                 Notification::End { number, .. } | Notification::Error { number, .. }
                     if number == open_number =>
@@ -679,15 +753,20 @@ impl ControlState {
             Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
                 if !matches!(window, Id::Window(_)) {
                     self.violations = self.violations.saturating_add(1);
+                } else {
+                    self.windows.remove(&window);
                 }
-                self.windows.remove(&window);
                 None
             }
             Notification::SessionChanged { session, name } => {
+                // Wrong-kind ids do not mutate state, and the
+                // name is re-cleaned like the parser does
+                // (proof 17: both were stored as forged).
                 if !matches!(session, Id::Session(_)) {
                     self.violations = self.violations.saturating_add(1);
+                } else {
+                    self.session = Some((session, clean_name(&name)));
                 }
-                self.session = Some((session, name.chars().take(MAX_NAME_CHARS).collect()));
                 None
             }
             Notification::Pause { pane } => {
@@ -704,13 +783,14 @@ impl ControlState {
             Notification::Continue { pane } => {
                 if !matches!(pane, Id::Pane(_)) {
                     self.violations = self.violations.saturating_add(1);
+                } else {
+                    self.paused_panes.remove(&pane);
                 }
-                self.paused_panes.remove(&pane);
                 None
             }
             Notification::Exit { reason } => {
                 self.exited = true;
-                self.exit_reason = reason.map(|r| r.chars().take(MAX_NAME_CHARS).collect());
+                self.exit_reason = reason.map(|r| clean_name(&r));
                 None
             }
             Notification::Unknown { .. } => {

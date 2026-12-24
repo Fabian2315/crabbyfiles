@@ -108,7 +108,7 @@ impl ChromeTheme {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TabState {
     pub profile: ProfileKind,
     pub cwd: PathBuf,
@@ -121,13 +121,13 @@ pub struct TabState {
     pub custom_title: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SplitState {
     pub layout: SplitLayout,
     pub secondary: TabState,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SessionState {
     pub tabs: Vec<TabState>,
     pub active: usize,
@@ -146,6 +146,40 @@ pub struct SessionState {
     /// Desktop notifications from program output (OSC 9/777/
     /// 99, settings panel). Legacy files parse to enabled.
     pub notifications: bool,
+}
+
+// Debug carries counts/lengths only: cwd and title are
+// user paths/text (proof 17).
+impl std::fmt::Debug for TabState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabState")
+            .field("profile", &self.profile)
+            .field("cwd_len", &self.cwd.as_os_str().len())
+            .field("title_len", &self.title.len())
+            .field("custom_title", &self.custom_title)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SplitState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitState")
+            .field("layout", &self.layout)
+            .field("secondary", &self.secondary)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionState")
+            .field("tabs", &self.tabs.len().min(MAX_TABS + 1))
+            .field("active", &self.active)
+            .field("has_split", &self.split.is_some())
+            .field("font_size", &self.font_size)
+            .field("theme", &self.theme)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionState {
@@ -254,6 +288,15 @@ impl SessionState {
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if self.tabs.is_empty() {
             return Err("refusing to save a session with no tabs".to_string());
+        }
+        // Serialize truncates at MAX_TABS; saving past it
+        // silently dropped tabs while returning Ok
+        // (proof 17). Refuse, leaving the prior file alone.
+        if self.tabs.len() > MAX_TABS {
+            return Err(format!(
+                "refusing to save {} tabs (cap {MAX_TABS})",
+                self.tabs.len()
+            ));
         }
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -602,7 +645,9 @@ impl SessionState {
             return 0;
         }
         let mut remapped = 0;
-        for tab in &mut self.tabs {
+        // Bounded: a forged tab vec made this an unbounded
+        // stat() loop (proof 17).
+        for tab in self.tabs.iter_mut().take(MAX_TABS) {
             if !tab.cwd.is_dir() {
                 tab.cwd = fallback.to_path_buf();
                 remapped += 1;

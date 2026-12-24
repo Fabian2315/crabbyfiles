@@ -119,7 +119,7 @@ impl AbortReason {
 }
 
 /// One completed unit from the stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     /// Printable text bytes (may contain multi-byte UTF-8; split
     /// characters are held back until complete or proven invalid,
@@ -172,6 +172,85 @@ pub enum StreamEvent {
         reason: AbortReason,
         buffered: usize,
     },
+}
+
+// Debug carries kinds/lengths only: text and string
+// payloads are pane output / clipboard content (proof 17).
+impl std::fmt::Debug for StreamEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamEvent::Text(bytes) => f.debug_struct("Text").field("len", &bytes.len()).finish(),
+            StreamEvent::Control(b) => f.debug_tuple("Control").field(b).finish(),
+            StreamEvent::InvalidBytes(n) => f.debug_tuple("InvalidBytes").field(n).finish(),
+            StreamEvent::Csi {
+                kind,
+                params,
+                intermediates,
+                final_byte,
+                truncated,
+                ..
+            } => f
+                .debug_struct("Csi")
+                .field("kind", kind)
+                .field("params_len", &params.len())
+                .field("intermediates_len", &intermediates.len())
+                .field("final_byte", final_byte)
+                .field("truncated", truncated)
+                .finish(),
+            StreamEvent::Str {
+                kind,
+                string_kind,
+                osc_command,
+                payload,
+                dropped,
+            } => f
+                .debug_struct("Str")
+                .field("kind", kind)
+                .field("string_kind", string_kind)
+                .field("osc_command", osc_command)
+                .field("payload_len", &payload.len())
+                .field("dropped", dropped)
+                .finish(),
+            StreamEvent::Escape {
+                kind,
+                intermediates,
+                final_byte,
+                truncated,
+            } => f
+                .debug_struct("Escape")
+                .field("kind", kind)
+                .field("intermediates_len", &intermediates.len())
+                .field("final_byte", final_byte)
+                .field("truncated", truncated)
+                .finish(),
+            StreamEvent::Oversized { what, cap } => f
+                .debug_struct("Oversized")
+                .field("what", what)
+                .field("cap", cap)
+                .finish(),
+            StreamEvent::Aborted {
+                what,
+                reason,
+                buffered,
+            } => f
+                .debug_struct("Aborted")
+                .field("what", what)
+                .field("reason", reason)
+                .field("buffered", buffered)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FeedReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedReport")
+            .field("events", &self.events.len())
+            .field("events_dropped", &self.events_dropped)
+            .field("dropped_chunk_bytes", &self.dropped_chunk_bytes)
+            .field("pending", &self.pending)
+            .finish()
+    }
 }
 
 impl StreamEvent {
@@ -348,7 +427,7 @@ impl StreamStats {
 }
 
 /// Result of one [`VtStream::feed`] call.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct FeedReport {
     pub events: Vec<StreamEvent>,
     /// Completed units past [`MAX_EVENTS_PER_FEED`] (counted in

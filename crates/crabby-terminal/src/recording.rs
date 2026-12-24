@@ -38,6 +38,10 @@ pub const MAX_RECORDING_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CAST_BYTES: usize = 32 * 1024 * 1024;
 /// Characters kept in header title/command.
 pub const MAX_HEADER_CHARS: usize = 256;
+/// Most header fields accepted (proof 17: a flood of
+/// distinct tiny fields was copied whole and
+/// duplicate-scanned quadratically).
+pub const MAX_HEADER_FIELDS: usize = 64;
 /// Placeholder substituted for redacted input events.
 pub const REDACTED_INPUT: &str = "[input redacted]";
 
@@ -620,8 +624,14 @@ fn header_fields(line: &str) -> Option<Vec<(String, String)>> {
         return Some(fields);
     }
     loop {
+        if fields.len() >= MAX_HEADER_FIELDS {
+            return None;
+        }
         i = skip_ws(i);
         let (key, used) = parse_json_string(&line[i..])?;
+        if key.len() > MAX_HEADER_CHARS {
+            return None;
+        }
         i += used;
         i = skip_ws(i);
         if bytes.get(i) != Some(&b':') {
@@ -697,9 +707,14 @@ fn parse_header(line: &str) -> Result<CastHeader, String> {
     let fields = header_fields(line).ok_or("header is not a JSON object")?;
     // Duplicate keys are ambiguous evidence (which copy did
     // the recorder mean?), not last-wins.
-    for (i, (key, _)) in fields.iter().enumerate() {
-        if fields[..i].iter().any(|(k, _)| k == key) {
-            return Err(format!("duplicate header key {key:?}"));
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (key, _) in &fields {
+            if !seen.insert(key.as_str()) {
+                // Length only: the key is hostile text and
+                // was echoed whole into the error (proof 17).
+                return Err(format!("duplicate header key ({} bytes)", key.len()));
+            }
         }
     }
     let get = |key: &str| {

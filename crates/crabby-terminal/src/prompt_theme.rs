@@ -52,7 +52,7 @@ pub const MAX_MODULES: usize = 128;
 pub const MAX_FIELD_CHARS: usize = 512;
 
 /// Git facts, gathered by the caller.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GitStatus {
     pub branch: String,
     pub ahead: u32,
@@ -66,7 +66,7 @@ pub struct GitStatus {
 
 /// Everything a prompt render may reference. All supplied,
 /// nothing probed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PromptContext {
     pub user: String,
     pub host: String,
@@ -88,6 +88,75 @@ pub struct PromptContext {
     pub os: String,
     /// `$custom:name` values.
     pub custom: BTreeMap<String, String>,
+}
+
+// Debug carries lengths/counts only: branch, user, host,
+// cwd, custom values and rendered text are user content;
+// Segment is recursive, so its Debug must not recurse on
+// a forged tree either (proof 17).
+impl std::fmt::Debug for GitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitStatus")
+            .field("branch_len", &self.branch.len())
+            .field("ahead", &self.ahead)
+            .field("behind", &self.behind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PromptContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptContext")
+            .field("user_len", &self.user.len())
+            .field("host_len", &self.host.len())
+            .field("cwd_len", &self.cwd.len())
+            .field("home_len", &self.home.len())
+            .field("is_root", &self.is_root)
+            .field("over_ssh", &self.over_ssh)
+            .field("exit_status", &self.exit_status)
+            .field("has_git", &self.git.is_some())
+            .field("custom", &self.custom.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Segment::Text(text) => f.debug_struct("Text").field("len", &text.len()).finish(),
+            Segment::Module(name) => f.debug_struct("Module").field("len", &name.len()).finish(),
+            Segment::Styled { children, style } => f
+                .debug_struct("Styled")
+                .field("children", &children.len())
+                .field("style", style)
+                .finish(),
+            Segment::Conditional(children) => f
+                .debug_struct("Conditional")
+                .field("children", &children.len())
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rendered")
+            .field("plain_len", &self.plain.len())
+            .field("ansi_len", &self.ansi.len())
+            .field("width", &self.width)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Theme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Theme")
+            .field("name_len", &self.name.len())
+            .field("format_len", &self.format.len())
+            .field("right_format_len", &self.right_format.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,7 +438,7 @@ fn palette_rgb(idx: u8) -> (u8, u8, u8) {
 }
 
 /// One node of a parsed format string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Segment {
     Text(String),
     Module(String),
@@ -747,7 +816,7 @@ pub fn render_module(
     Ok(text)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
     pub plain: String,
     pub ansi: String,
@@ -885,7 +954,7 @@ pub fn validate_format(format: &str) -> Vec<String> {
 }
 
 /// A named theme: left format plus optional right format.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Theme {
     pub name: &'static str,
     pub format: &'static str,

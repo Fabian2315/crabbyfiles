@@ -98,6 +98,13 @@ pub enum FindingKind {
     /// Base64/hex decode piped into a shell: the payload is
     /// deliberately unreadable.
     EncodedPipeShell,
+    /// Anything else piped into a shell/interpreter
+    /// (`cat payload | sh`): the producer's output executes
+    /// whatever it is (proof 17).
+    PipeToShell,
+    /// A fetcher writes a file that the same paste then
+    /// executes (`curl -o tool … && ./tool`) (proof 17).
+    DownloadThenExec,
     /// `history` manipulation / leading-space history evasion
     /// combined with a command (`HISTFILE=`, `history -c`).
     HistoryTamper,
@@ -125,6 +132,8 @@ impl FindingKind {
             FindingKind::DeviceWrite => "writes to a device",
             FindingKind::PermissiveChmod => "permissive chmod",
             FindingKind::EncodedPipeShell => "encoded payload piped into a shell",
+            FindingKind::PipeToShell => "piped into a shell",
+            FindingKind::DownloadThenExec => "downloads then executes a file",
             FindingKind::HistoryTamper => "tampers with shell history",
             FindingKind::ForkBomb => "fork bomb",
             FindingKind::VeryLong => "very long paste",
@@ -500,6 +509,9 @@ const SHELLS: &[&str] = &[
     "fish",
     "dash",
     "ksh",
+    "ash",
+    "csh",
+    "tcsh",
     "powershell",
     "pwsh",
     "cmd",
@@ -508,7 +520,112 @@ const SHELLS: &[&str] = &[
     "perl",
     "ruby",
     "node",
+    "php",
+    "lua",
+    "tclsh",
+    "deno",
+    "bun",
 ];
+
+/// Fetchers whose output/file is untrusted remote content.
+const FETCHERS: &[&str] = &[
+    "curl",
+    "wget",
+    "fetch",
+    "iwr",
+    "irm",
+    "aria2c",
+    "axel",
+    "httpie",
+    "invoke-webrequest",
+    "invoke-restmethod",
+];
+
+/// Quoted substrings of a line (single or double quotes),
+/// bounded in count; used to look inside `bash -c '…'` /
+/// `eval "…"` for the command that will actually run.
+fn quoted_substrings(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\'' || c == '"' {
+            let inner: String = chars.by_ref().take_while(|&ch| ch != c).collect();
+            if !inner.is_empty() && out.len() < 8 {
+                out.push(inner);
+            }
+        }
+    }
+    out
+}
+
+/// Files a fetcher command in this line writes: `-o`/`-O`
+/// arguments, `--output[=]`, a `>` redirect after a
+/// fetcher, and the remote basename for bare
+/// `curl -O <url>` / `wget <url>`. Tokens are lowercased
+/// by `tokens`, so paths compare case-insensitively.
+fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
+    if !cmds.iter().any(|c| FETCHERS.contains(&c.as_str())) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |path: &str| {
+        let path = path.trim_matches(|c| c == '\'' || c == '"');
+        if !path.is_empty()
+            && !path.starts_with('-')
+            && !path.contains("://")
+            && !out.iter().any(|p: &String| p == path)
+        {
+            out.push(path.to_string());
+        }
+    };
+    for (i, tok) in toks.iter().enumerate() {
+        match tok.as_str() {
+            // Tokens are lowercased, so `-O` arrives as
+            // `-o`: it is the remote-name form exactly when
+            // the next token is the URL itself.
+            "-o" | "--output" | "--output-document" => {
+                if let Some(next) = toks.get(i + 1) {
+                    if next.contains("://") {
+                        push(basename(next.trim_end_matches('/')));
+                    } else {
+                        push(next);
+                    }
+                }
+            }
+            ">" => {
+                if let Some(next) = toks.get(i + 1) {
+                    push(next);
+                }
+            }
+            _ => {
+                if let Some(path) = tok.strip_prefix("--output=") {
+                    push(path);
+                } else if let Some(path) = tok.strip_prefix('>') {
+                    if !path.is_empty() {
+                        push(path);
+                    }
+                }
+            }
+        }
+    }
+    // Bare remote-name forms: `curl -O <url>`, `wget <url>`
+    // write the URL basename in the current directory.
+    let remote_name = cmds.iter().any(|c| c == "wget")
+        && !toks
+            .iter()
+            .any(|t| matches!(t.as_str(), "-o" | "--output" | "--output-document"));
+    if remote_name {
+        for tok in toks {
+            if tok.contains("://") {
+                let base = basename(tok.trim_end_matches('/'));
+                if !base.is_empty() {
+                    push(base);
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Analyse `text`. `bracketed` says whether the focused
 /// program enabled bracketed paste: then nothing auto-submits,
@@ -611,22 +728,63 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
     // analysing the halves separately hid
     // `curl … \\` + `| sh` (proof round 9). Counts and
     // submitting lines above stay physical.
+    // Accumulate in place: re-copying the whole joined
+    // string per continuation line was quadratic in the
+    // joined length within the analysis cap (proof 17).
     let mut joined: Vec<(usize, String)> = Vec::new();
     for (idx, line, _) in &non_blank {
+        let mut continued = false;
         if let Some((_, current)) = joined.last_mut() {
-            let trimmed = current.trim_end().to_string();
-            let backslashes = trimmed.chars().rev().take_while(|c| *c == '\\').count();
+            let trimmed_len = current.trim_end().len();
+            let backslashes = current[..trimmed_len]
+                .chars()
+                .rev()
+                .take_while(|c| *c == '\\')
+                .count();
             if backslashes % 2 == 1 {
-                *current = format!("{} {}", &trimmed[..trimmed.len() - 1], line.trim());
-                continue;
-            }
-            if trimmed.ends_with('|') || trimmed.ends_with("&&") {
-                *current = format!("{trimmed} {}", line.trim());
-                continue;
+                current.truncate(trimmed_len - 1);
+                current.push(' ');
+                current.push_str(line.trim());
+                continued = true;
+            } else if current[..trimmed_len].ends_with('|')
+                || current[..trimmed_len].ends_with("&&")
+            {
+                current.truncate(trimmed_len);
+                current.push(' ');
+                current.push_str(line.trim());
+                continued = true;
             }
         }
-        joined.push((*idx, line.to_string()));
+        if !continued {
+            joined.push((*idx, line.to_string()));
+        }
     }
+    // Nested shell strings: `bash -c 'curl … | sh'` and
+    // `eval "curl … | sh"` hide the inner command inside
+    // quotes, where command_words sees one argument. Analyse
+    // quoted substrings of shell/eval lines as lines of
+    // their own (one level, bounded by the analysis cap).
+    let mut nested: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in &joined {
+        let cmds: Vec<String> = command_words(line)
+            .iter()
+            .map(|w| normalize_cmd(&basename(w).to_ascii_lowercase()))
+            .collect();
+        if cmds
+            .iter()
+            .any(|c| SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | "."))
+        {
+            for inner in quoted_substrings(line) {
+                if inner.contains('|') || inner.contains("$(") {
+                    nested.push((*idx, inner));
+                }
+            }
+        }
+    }
+    joined.extend(nested);
+    // Files a fetcher wrote earlier in this paste; executing
+    // one later in the same paste is download-then-exec.
+    let mut downloaded: Vec<String> = Vec::new();
     for (idx, line) in &joined {
         let idx = *idx;
         let line = line.as_str();
@@ -649,11 +807,7 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         // fetcher or decoder anywhere before it.
         let piped_to_shell =
             line.contains('|') && cmds.iter().skip(1).any(|c| SHELLS.contains(&c.as_str()));
-        if piped_to_shell
-            && cmds
-                .iter()
-                .any(|c| matches!(c.as_str(), "curl" | "wget" | "fetch" | "iwr" | "irm"))
-        {
+        if piped_to_shell && cmds.iter().any(|c| FETCHERS.contains(&c.as_str())) {
             push(PasteRisk::Danger, FindingKind::DownloadPipeShell, Some(idx));
         }
         // Download-and-run without a pipe: a fetcher inside
@@ -674,12 +828,7 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         let runner = words
             .iter()
             .any(|c| SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | "."));
-        if substitution
-            && runner
-            && words
-                .iter()
-                .any(|c| matches!(c.as_str(), "curl" | "wget" | "fetch" | "iwr" | "irm"))
-        {
+        if substitution && runner && words.iter().any(|c| FETCHERS.contains(&c.as_str())) {
             push(PasteRisk::Danger, FindingKind::DownloadPipeShell, Some(idx));
         }
         if substitution
@@ -698,6 +847,57 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 || lower.contains("openssl base64 -d"))
         {
             push(PasteRisk::Danger, FindingKind::EncodedPipeShell, Some(idx));
+        }
+        // Any other producer piped into a shell executes its
+        // output just the same (`cat payload | sh`); the
+        // fetcher/decoder cases above are the named subsets
+        // (proof 17). A shell piping into another shell is
+        // still execution of the first shell's output.
+        if piped_to_shell
+            && !cmds.iter().any(|c| FETCHERS.contains(&c.as_str()))
+            && !(lower.contains("base64 -d")
+                || lower.contains("base64 --decode")
+                || lower.contains("xxd -r")
+                || lower.contains("openssl enc -d")
+                || lower.contains("openssl base64 -d"))
+        {
+            push(PasteRisk::Danger, FindingKind::PipeToShell, Some(idx));
+        }
+        // Download-then-exec, same line or later lines: a
+        // token naming a file a fetcher wrote (directly, via
+        // ./name, or as a shell's argument) executes it.
+        {
+            let exec_of_download = downloaded.iter().any(|path| {
+                toks.iter().any(|t| {
+                    t == path
+                        || t.strip_prefix("./") == Some(path.as_str())
+                        || *t == format!("./{}", basename(path))
+                })
+            });
+            if exec_of_download {
+                push(PasteRisk::Danger, FindingKind::DownloadThenExec, Some(idx));
+            }
+            for path in download_targets(&cmds, &toks) {
+                if !downloaded.contains(&path) && downloaded.len() < 64 {
+                    downloaded.push(path);
+                }
+            }
+            // Same-line `curl -o tool … && ./tool`: the target
+            // was registered after the check above, so re-check
+            // against this line's own downloads when a command
+            // separator follows the fetcher.
+            if line.contains("&&") || line.contains(';') {
+                let same_line = downloaded.iter().any(|path| {
+                    toks.iter()
+                        .filter(|t| *t == path || t.strip_prefix("./") == Some(path.as_str()))
+                        .count()
+                        >= 2
+                        || toks.iter().any(|t| *t == format!("./{}", basename(path)))
+                });
+                if same_line {
+                    push(PasteRisk::Danger, FindingKind::DownloadThenExec, Some(idx));
+                }
+            }
         }
         if cmds.iter().any(|c| c == "rm") {
             let flags: String = toks
