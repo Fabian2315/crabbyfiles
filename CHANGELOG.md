@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Archive: third-party bzip2/7z interop fixture test (2026-12-23)
+
+- Added an `#[ignore]`d fixture-emitting test
+  `emit_interop_fixtures_tar_bz2_and_7z` in
+  `crates/crabby-archive/src/lib.rs` (empty dir, Unicode filename,
+  deterministic 1 MiB binary) for external extraction verification of
+  Crabby-written `tar.bz2`, raw `.bz2`, and `7z` (Copy/LZMA) archives
+  ([#825](https://github.com/crabbyfiles/crabbyfiles/issues/825)).
+
 ### PDF: outline/bookmark hostile-case tests (2026-12-23)
 
 - Added deterministic hostile-input tests in
