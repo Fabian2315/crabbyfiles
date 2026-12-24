@@ -222,9 +222,16 @@ fn parse_field(
     max: u32,
     names: Option<&[&str]>,
     name_base: u32,
+    allow_question: bool,
 ) -> Result<(Vec<u32>, bool), String> {
     if field.is_empty() || field.len() > 128 {
         return Err("invalid cron field".into());
+    }
+    // Quartz `?` ("no specific value") is a day-field
+    // spelling only, and only as the whole field; in
+    // minute/hour/month it silently meant `*`.
+    if field.contains('?') && !(allow_question && field == "?") {
+        return Err("'?' is only allowed as a whole day field".into());
     }
     let restricted = field != "*" && field != "?";
     let mut values: Vec<u32> = Vec::new();
@@ -297,12 +304,15 @@ impl CronExpr {
         if fields.len() != 5 {
             return Err("cron expression needs five fields".into());
         }
-        let (minutes, _) = parse_field(fields[0], 0, 59, None, 0)?;
-        let (hours, _) = parse_field(fields[1], 0, 23, None, 0)?;
-        let (months, _) = parse_field(fields[3], 1, 12, Some(&MONTH_NAMES), 1)?;
+        let (minutes, _) = parse_field(fields[0], 0, 59, None, 0, false)?;
+        let (hours, _) = parse_field(fields[1], 0, 23, None, 0, false)?;
+        let (months, _) = parse_field(fields[3], 1, 12, Some(&MONTH_NAMES), 1, false)?;
 
         // Day-of-month with L / LW / nW specials.
         let dom_field = fields[2];
+        if dom_field.contains('?') && dom_field != "?" {
+            return Err("'?' is only allowed as a whole day field".into());
+        }
         let dom_restricted = dom_field != "*" && dom_field != "?";
         let mut dom_days = [false; 32];
         let mut dom_last = false;
@@ -328,7 +338,7 @@ impl CronExpr {
             }
         }
         if !plain_dom.is_empty() {
-            let (days, _) = parse_field(&plain_dom.join(","), 1, 31, None, 0)?;
+            let (days, _) = parse_field(&plain_dom.join(","), 1, 31, None, 0, true)?;
             for day in days {
                 dom_days[day as usize] = true;
             }
@@ -338,6 +348,9 @@ impl CronExpr {
 
         // Day-of-week with xL / x#n specials; 7 means Sunday.
         let dow_field = fields[4];
+        if dow_field.contains('?') && dow_field != "?" {
+            return Err("'?' is only allowed as a whole day field".into());
+        }
         let dow_restricted = dow_field != "*" && dow_field != "?";
         let mut dow_days = [false; 7];
         let mut dow_last = [false; 7];
@@ -368,7 +381,7 @@ impl CronExpr {
             }
         }
         if !plain_dow.is_empty() {
-            let (days, _) = parse_field(&plain_dow.join(","), 0, 7, Some(&DOW_NAMES), 0)?;
+            let (days, _) = parse_field(&plain_dow.join(","), 0, 7, Some(&DOW_NAMES), 0, true)?;
             for day in days {
                 dow_days[(day % 7) as usize] = true;
             }
@@ -381,14 +394,12 @@ impl CronExpr {
         }
         // Restricted means the set actually restricts:
         // `*/1`, `1-31` and `0-6` select every day and
-        // must not flip the both-restricted OR rule.
-        let dom_restricted = dom_restricted
-            && !(dom_days[1..=31].iter().all(|&d| d)
-                && !dom_last
-                && !dom_last_weekday
-                && dom_nearest_weekday.is_empty());
-        let dow_restricted = dow_restricted
-            && !(dow_days.iter().all(|&d| d) && !dow_last.iter().any(|&d| d) && dow_nth.is_empty());
+        // must not flip the both-restricted OR rule. A
+        // redundant special (`*,L`, `*,5L`) does not
+        // change that: the plain set already covers
+        // every day, so the field restricts nothing.
+        let dom_restricted = dom_restricted && !dom_days[1..=31].iter().all(|&d| d);
+        let dow_restricted = dow_restricted && !dow_days.iter().all(|&d| d);
 
         let mut minute_set = [false; 60];
         for m in minutes {
@@ -581,7 +592,9 @@ impl CronExpr {
         if !(1..=MAX_CRON_WINDOW_DAYS).contains(&days) {
             return Err("cron window out of range".into());
         }
-        let cap = cap.min(MAX_CRON_FIRES);
+        if cap == 0 || cap > MAX_CRON_FIRES {
+            return Err("cron fire cap out of range".into());
+        }
         let end = start_unix
             .checked_add(days * 86_400)
             .ok_or("cron window overflow")?;

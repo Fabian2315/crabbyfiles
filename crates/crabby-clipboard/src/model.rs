@@ -562,6 +562,8 @@ pub fn looks_sensitive(text: &str) -> bool {
             || has_secret_xml_element(t, t_ctx)
             || has_password_form_field(t, t_ctx)
             || has_secret_name_value_pair(t, t_ctx)
+            || has_credential_combo_line(t)
+            || has_secret_setter_call(t)
     };
     // The context describes `text`; it applies to the
     // normalized form only when normalisation was a
@@ -1682,8 +1684,11 @@ fn assignment_operator_value(text: &str, after: usize) -> Option<(&str, bool)> {
     // dominates in debug builds. All trimmed bytes are
     // ASCII, so slicing stays on char boundaries.
     let bytes = text.as_bytes();
+    // Markdown emphasis/code wrapping around the label
+    // (`**password**: …`, `` `api_key`: … ``) does not
+    // detach the value.
     let mut at = after;
-    while at < bytes.len() && matches!(bytes[at], b'"' | b'\'' | b' ' | b'\t') {
+    while at < bytes.len() && matches!(bytes[at], b'"' | b'\'' | b' ' | b'\t' | b'*' | b'`') {
         at += 1;
     }
     let mut rest = &text[at..];
@@ -1744,38 +1749,57 @@ fn assignment_operator_value(text: &str, after: usize) -> Option<(&str, bool)> {
     };
     // `==`/`===` comparisons and R-style `<-` also carry
     // the literal secret (`password == "hunter2"`).
+    // Table-row pipe delimiter (`| password | hunter |`,
+    // `password | hunter`): the value must run to the
+    // end of the line or the next pipe, so a shell pipe
+    // (`password | grep x`) stays visible.
+    let pipe_value = rest.strip_prefix('|').and_then(|tail| {
+        let tail = tail.trim_start_matches([' ', '\t']);
+        let token_end = tail
+            .find(|c: char| c.is_whitespace() || c == '|')
+            .unwrap_or(tail.len());
+        let after = tail[token_end..].trim_start_matches([' ', '\t']);
+        if token_end > 0 && (after.is_empty() || after.starts_with('|')) {
+            Some(tail)
+        } else {
+            None
+        }
+    });
     // Compound assignment still writes the literal
     // secret (`password += …`, Make `?=`, Ruby `||=`).
     // Dispatch on the first byte instead of trying every
     // operator prefix per identifier; longest operator
     // first within each byte, as before.
-    let (value, comparison) = match rest.as_bytes().first() {
-        Some(b':') => (rest.strip_prefix(":=").unwrap_or(&rest[1..]), false),
-        Some(b'=') => {
-            if let Some(v) = rest.strip_prefix("=>") {
-                (v, false)
-            } else if let Some(v) = rest.strip_prefix("===") {
-                (v, true)
-            } else if let Some(v) = rest.strip_prefix("==") {
-                (v, true)
-            } else {
-                (&rest[1..], false)
+    let (value, comparison) = match pipe_value {
+        Some(value) => (value, false),
+        None => match rest.as_bytes().first() {
+            Some(b':') => (rest.strip_prefix(":=").unwrap_or(&rest[1..]), false),
+            Some(b'=') => {
+                if let Some(v) = rest.strip_prefix("=>") {
+                    (v, false)
+                } else if let Some(v) = rest.strip_prefix("===") {
+                    (v, true)
+                } else if let Some(v) = rest.strip_prefix("==") {
+                    (v, true)
+                } else {
+                    (&rest[1..], false)
+                }
             }
-        }
-        Some(b'-') => (rest.strip_prefix("->")?, false),
-        Some(b'<') => (rest.strip_prefix("<-")?, false),
-        Some(b'!') => (rest.strip_prefix("!=")?, true),
-        Some(b'+') => (rest.strip_prefix("+=")?, false),
-        Some(b'?') => (rest.strip_prefix("?=")?, false),
-        Some(b'|') => (
-            rest.strip_prefix("||=")
-                .or_else(|| rest.strip_prefix("|="))?,
-            false,
-        ),
-        Some(b'&') => (rest.strip_prefix("&=")?, false),
-        Some(b'^') => (rest.strip_prefix("^=")?, false),
-        Some(b'%') => (rest.strip_prefix("%=")?, false),
-        _ => return None,
+            Some(b'-') => (rest.strip_prefix("->")?, false),
+            Some(b'<') => (rest.strip_prefix("<-")?, false),
+            Some(b'!') => (rest.strip_prefix("!=")?, true),
+            Some(b'+') => (rest.strip_prefix("+=")?, false),
+            Some(b'?') => (rest.strip_prefix("?=")?, false),
+            Some(b'|') => (
+                rest.strip_prefix("||=")
+                    .or_else(|| rest.strip_prefix("|="))?,
+                false,
+            ),
+            Some(b'&') => (rest.strip_prefix("&=")?, false),
+            Some(b'^') => (rest.strip_prefix("^=")?, false),
+            Some(b'%') => (rest.strip_prefix("%=")?, false),
+            _ => return None,
+        },
     };
     Some((value.trim_start_matches([' ', '\t']), comparison))
 }
@@ -2039,11 +2063,222 @@ fn assignment_value_counts(
 /// same credential as their glued spellings, and the
 /// assignment must follow the full label, so
 /// `api key policy: rotate` stays visible.
+/// Credential-combo lines (`alice@example.com:huntertwo`,
+/// `alice:huntertwo`): the canonical combo-list shape has
+/// no secret-naming label at all. A whole line must be
+/// exactly `identifier:password` with no spaces; label
+/// prose (`note: remember…`, `chapter 3: intro`), ratios
+/// and times (all-digit right side) stay visible.
+fn has_credential_combo_line(text: &str) -> bool {
+    const LABELS: &[&str] = &[
+        "note",
+        "chapter",
+        "ratio",
+        "title",
+        "subject",
+        "name",
+        "user",
+        "username",
+        "email",
+        "time",
+        "date",
+        "warning",
+        "error",
+        "info",
+        "todo",
+        "example",
+        "http",
+        "https",
+        "key",
+        "value",
+        "type",
+        "status",
+        "version",
+        "id",
+        "url",
+        "path",
+        "file",
+        "line",
+        "page",
+        "step",
+        "part",
+        "section",
+        "figure",
+        "table",
+        "appendix",
+        "volume",
+        "issue",
+        // URI schemes and query-field labels are not
+        // usernames (`geo:52.52,13.40`, `javascript:…`,
+        // `source:manual`).
+        "geo",
+        "javascript",
+        "data",
+        "mailto",
+        "tel",
+        "sms",
+        "urn",
+        "blob",
+        "about",
+        "file",
+        "ftp",
+        "ws",
+        "wss",
+        "bitcoin",
+        "magnet",
+        "kind",
+        "source",
+        "minbytes",
+        "maxbytes",
+        "minlines",
+        "mincopies",
+        "after",
+        "before",
+        "pinned",
+    ];
+    for line in text.lines().take(512) {
+        let line = line.trim().trim_start_matches("- ").trim();
+        if line.len() < 10 || line.len() > 256 || line.contains(char::is_whitespace) {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(':') else {
+            continue;
+        };
+        if left.len() < 3
+            || left.len() > 64
+            || !left
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'@'))
+            || !left.bytes().any(|b| b.is_ascii_alphabetic())
+            || LABELS.contains(&left.to_ascii_lowercase().as_str())
+            // An uppercase-bearing bare left side is a
+            // label, not a username (`DTSTART:20260102…`,
+            // `TRIGGER:-PT15M`, `Content-Type:…`); combo
+            // usernames are lowercase-shaped, and an
+            // email-shaped left side is unambiguous.
+            || (!left.contains('@') && left.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            continue;
+        }
+        // An email-shaped left side is unambiguous; a bare
+        // username needs a longer password side.
+        let min_right = if left.contains('@') { 4 } else { 6 };
+        if right.len() >= min_right
+            && right.bytes().any(|b| b.is_ascii_alphabetic())
+            && right.bytes().all(|b| {
+                b.is_ascii_graphic()
+                    && !matches!(
+                        b,
+                        b':' | b'/'
+                            | b'='
+                            | b'&'
+                            | b'?'
+                            | b','
+                            | b';'
+                            | b'('
+                            | b')'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b'<'
+                            | b'>'
+                    )
+            })
+            && !is_placeholder_value(right)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The secret named as a quoted first argument / block
+/// label, with the value carried separately:
+/// `config.set("password", "huntertwo")`,
+/// `variable "db_password" { default = "huntertwo" }`.
+/// Placeholder values stay exempt.
+fn has_secret_setter_call(text: &str) -> bool {
+    if !has_secret_marker(text) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'"' | b'\'') {
+            i += 1;
+            continue;
+        }
+        let quote = bytes[i];
+        let quote_at = i;
+        let Some(end) = text[i + 1..].find(quote as char).map(|at| i + 1 + at) else {
+            break;
+        };
+        let name = &text[i + 1..end];
+        i = end + 1;
+        if name.len() > 64 || secret_key_strength(name).is_none() {
+            continue;
+        }
+        let rest = text[end + 1..].trim_start_matches([' ', '\t']);
+        // Two-argument setter: `("password", "value")`.
+        // The quoted name must sit in argument position
+        // (after `(` or `,`): a JSON value that merely
+        // names a secret type (`"type": "apiKey",
+        // "name": …`) is metadata, not a setter call.
+        let arg_position = text[..quote_at]
+            .trim_end_matches([' ', '\t'])
+            .ends_with(['(', ',']);
+        if arg_position {
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                let after_comma = after_comma.trim_start_matches([' ', '\t']);
+                if let Some(q) = after_comma
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '"' | '\''))
+                {
+                    if let Some(close) = after_comma[1..].find(q) {
+                        let value = &after_comma[1..1 + close];
+                        if value.len() >= 4 && !is_placeholder_value(value) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Terraform-style block: `variable "db_password"
+        // { default = "value" }` within a short window.
+        if rest.starts_with('{') {
+            let window = &rest[..rest.len().min(256)];
+            if let Some(at) = window.find("default") {
+                let tail = window[at + "default".len()..]
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix('=')
+                    .map(|t| t.trim_start_matches([' ', '\t']));
+                if let Some(tail) = tail {
+                    if let Some(q) = tail.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                        if let Some(close) = tail[1..].find(q) {
+                            let value = &tail[1..1 + close];
+                            if value.len() >= 4 && !is_placeholder_value(value) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_secret_key_assignment(text: &str, ctx: Option<&ScanContext>) -> bool {
     // Every assignment operator contains one of these;
     // prose without any cannot carry an assignment.
     if let Some(ctx) = ctx {
-        if !ctx.has_byte(b'=') && !ctx.has_byte(b':') && !ctx.has_byte(b'<') && !ctx.has_byte(b'>')
+        if !ctx.has_byte(b'=')
+            && !ctx.has_byte(b':')
+            && !ctx.has_byte(b'<')
+            && !ctx.has_byte(b'>')
+            && !ctx.has_byte(b'|')
         {
             return false;
         }
@@ -2448,6 +2683,10 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "mnemonic",
         "storepass",
         "keypass",
+        "puk",
+        "licence",
+        "supabase",
+        "wrangler",
         "seed",
         "recovery",
         "passcode",
@@ -3119,8 +3358,8 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             // digits and stays visible.
             {
                 let label_len = match (word(i), word(i + 1)) {
-                    ("pin", "code") | ("otp", "code") => Some(2),
-                    _ if matches!(word(i), "pin" | "otp") => Some(1),
+                    ("pin", "code") | ("otp", "code") | ("puk", "code") | ("sim", "puk") => Some(2),
+                    _ if matches!(word(i), "pin" | "otp" | "puk") => Some(1),
                     _ => None,
                 };
                 if let Some(len) = label_len {
@@ -3145,6 +3384,52 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         && v.bytes().all(|b| b.is_ascii_digit() || b == b'-')
                         && !v.starts_with('-')
                         && !v.ends_with('-')
+                    {
+                        return true;
+                    }
+                }
+            }
+            // Driving licence / license number: label plus
+            // an alphanumeric value carrying a digit. Label
+            // prose (`license number field is required`)
+            // has no digit in the next token.
+            {
+                let label_len = match (word(i), word(i + 1), word(i + 2)) {
+                    ("driver's", "license", "number")
+                    | ("drivers", "license", "number")
+                    | ("driver", "license", "number")
+                    | ("driving", "licence", "number")
+                    | ("driving", "license", "number") => Some(3),
+                    ("license", "number", _) | ("licence", "number", _) => Some(2),
+                    _ => None,
+                };
+                if let Some(len) = label_len {
+                    if let Some(value) = tokens.get(i + len) {
+                        let v = value.trim_end_matches(['.', ',', ';']);
+                        if v.len() >= 5
+                            && v.bytes().all(|b| b.is_ascii_alphanumeric())
+                            && v.bytes().any(|b| b.is_ascii_digit())
+                            && real_value(v)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Recovery key with letter groups (`recovery
+            // key: ABCD-EFGH-IJKL-MNOP`, FileVault shape);
+            // digit groups already count via the grouped
+            // key rules. Prose carries no grouped value.
+            if word(i) == "recovery" && word(i + 1) == "key" {
+                if let Some(value) = tokens.get(i + 2) {
+                    let v = value.trim_end_matches(['.', ',', ';']);
+                    let groups: Vec<&str> = v.split('-').collect();
+                    if groups.len() >= 3
+                        && groups.iter().all(|g| {
+                            (3..=6).contains(&g.len())
+                                && g.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                        && v.bytes().any(|b| b.is_ascii_alphabetic())
                     {
                         return true;
                     }
@@ -3353,6 +3638,14 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 | ("alarm", "code")
                 | ("access", "code")
                 | ("login", "code")
+                | ("locker", "code")
+                | ("garage", "code")
+                | ("keypad", "code")
+                | ("entry", "code")
+                | ("intercom", "code")
+                | ("mailbox", "code")
+                | ("building", "code")
+                | ("pairing", "code")
                 | ("2fa", "code")
                 | ("mfa", "code")
         ) || word(i) == "passcode"
@@ -3375,6 +3668,32 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         // stays visible.
         {
             let bare = tok.trim_start_matches(':');
+            // A plain dictionary word in a position where
+            // only a password can appear, as the final
+            // token (`requirepass huntertwo`, `PASS
+            // huntertwo`): prose continuations and prose
+            // values (`auth is required …`) stay visible.
+            let plain_final = |idx: usize| -> bool {
+                idx + 1 == tokens.len()
+                    && tokens.get(idx).is_some_and(|value| {
+                        let value = value.trim_end_matches(['.', ',', ';']);
+                        value.len() >= 6
+                            && value.bytes().all(|b| b.is_ascii_alphabetic())
+                            && !matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "required"
+                                    | "directive"
+                                    | "enabled"
+                                    | "disabled"
+                                    | "optional"
+                                    | "missing"
+                                    | "invalid"
+                                    | "please"
+                                    | "endpoint"
+                            )
+                            && real_value(value)
+                    })
+            };
             let credential_shaped = |v: &str| {
                 // A `key=value` field or an email address
                 // after `login` is a log line, not the
@@ -3389,7 +3708,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             if bare == "login" {
                 if let (Some(_user), Some(value)) = (tokens.get(i + 1), tokens.get(i + 2)) {
                     let value = value.trim_end_matches(['.', ',', ';']);
-                    if credential_shaped(value) && real_value(value) {
+                    if (credential_shaped(value) && real_value(value)) || plain_final(i + 2) {
                         return true;
                     }
                 }
@@ -3402,7 +3721,9 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 if let Some(value) = tokens.get(i + 1) {
                     let value = value.trim_end_matches(['.', ',', ';']);
-                    if value.len() >= 4 && credential_shaped(value) && real_value(value) {
+                    if (value.len() >= 4 && credential_shaped(value) && real_value(value))
+                        || plain_final(i + 1)
+                    {
                         return true;
                     }
                 }
@@ -3421,7 +3742,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             if matches!(bare, "requirepass" | "masterauth") {
                 if let Some(value) = tokens.get(i + 1) {
                     let value = value.trim_end_matches(['.', ',', ';']);
-                    if credential_shaped(value) && real_value(value) {
+                    if (credential_shaped(value) && real_value(value)) || plain_final(i + 1) {
                         return true;
                     }
                 }
@@ -3436,6 +3757,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     .map(|v| v.trim_end_matches(['.', ',', ';']));
                 if two.is_some_and(|v| credential_shaped(v) && real_value(v))
                     || one.is_some_and(|v| credential_shaped(v) && real_value(v))
+                    || (word(i + 1) != "is" && (plain_final(i + 2) || plain_final(i + 1)))
                 {
                     return true;
                 }
@@ -4982,6 +5304,31 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             // a secret-named variable with a carried value
             // (the prompting two-positional form and
             // `vercel env ls` stay visible).
+            // Secret-manager setters declare the secret by
+            // subcommand whatever it is named: `supabase
+            // secrets set NAME=<v>`, and wrangler's secret
+            // value arrives on stdin (`echo <v> | wrangler
+            // secret put NAME`).
+            "supabase" => {
+                if word(i + 1) == "secrets" && word(i + 2) == "set" {
+                    for j in i + 3..(i + 10).min(tokens.len()) {
+                        if let Some((_, v)) = tokens[j].split_once('=') {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "wrangler" => {
+                if word(i + 1) == "secret"
+                    && word(i + 2) == "put"
+                    && tokens.get(i + 3).is_some()
+                    && tokens[..i].iter().any(|t| *t == "|")
+                {
+                    return true;
+                }
+            }
             "vercel" => {
                 if word(i + 1) == "env" && word(i + 2) == "add" {
                     if let (Some(name), Some(_env), Some(value)) =

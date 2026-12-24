@@ -977,6 +977,10 @@ fn parse_xml(text: &str) -> Result<Vec<XmlNode>, String> {
     }
     fn validate_attrs(attrs: &str) -> Result<(), String> {
         // name="value" / name='value' pairs only.
+        // Duplicate attribute names are not well-formed
+        // XML, and a name must not start with a digit,
+        // '-' or '.'.
+        let mut seen: Vec<&str> = Vec::new();
         let mut rest = attrs.trim();
         while !rest.is_empty() {
             let eq = rest.find('=').ok_or("XML attribute without '='")?;
@@ -984,10 +988,18 @@ fn parse_xml(text: &str) -> Result<Vec<XmlNode>, String> {
             if name.is_empty()
                 || !name
                     .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | ':'))
+                || !name
+                    .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
             {
                 return Err(format!("invalid XML attribute name {name:?}"));
             }
+            if seen.contains(&name) {
+                return Err(format!("duplicate XML attribute {name:?}"));
+            }
+            seen.push(name);
             rest = rest[eq + 1..].trim_start();
             let quote = rest.chars().next().ok_or("missing XML attribute value")?;
             if quote != '"' && quote != '\'' {

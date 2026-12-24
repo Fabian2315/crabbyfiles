@@ -51,7 +51,16 @@ impl MimeType {
             out.push_str("; ");
             out.push_str(k);
             out.push('=');
-            out.push_str(v);
+            // A non-token value renders quoted, so the
+            // rendered form re-parses to the same value
+            // instead of emitting raw separators.
+            if valid_token(v) {
+                out.push_str(v);
+            } else {
+                out.push('"');
+                out.push_str(v);
+                out.push('"');
+            }
         }
         out
     }
@@ -159,7 +168,8 @@ pub fn canonicalize_mime(input: &str) -> Result<MimeType, String> {
         // `charset="utf-8` / `charset=utf-8"` are
         // malformed, not values to trim into shape.
         let raw_value = value.trim();
-        let mut value = if raw_value.starts_with('"') || raw_value.ends_with('"') {
+        let quoted = raw_value.starts_with('"') || raw_value.ends_with('"');
+        let mut value = if quoted {
             if raw_value.len() < 2 || !raw_value.starts_with('"') || !raw_value.ends_with('"') {
                 return Err(format!(
                     "unbalanced quoted MIME parameter value for {name:?}"
@@ -188,11 +198,15 @@ pub fn canonicalize_mime(input: &str) -> Result<MimeType, String> {
         }
         // Parameter values are rendered back into headers:
         // control characters (CRLF above all), spaces and
-        // separators are injection, not data.
+        // separators are injection, not data. An unquoted
+        // value must be a token; separators belong in the
+        // quoted form, which render() re-quotes.
         if value.is_empty()
             || value
                 .chars()
                 .any(|c| c.is_control() || matches!(c, ' ' | ';' | ',' | '"' | '\\'))
+            || (!quoted && !valid_token(&value))
+            || (quoted && !value.is_ascii())
         {
             return Err(format!("invalid MIME parameter value for {name:?}"));
         }

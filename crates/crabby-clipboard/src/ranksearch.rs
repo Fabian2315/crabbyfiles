@@ -296,8 +296,10 @@ fn parse_query(query: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
                         rest = &after[close + 1..];
                     }
                     None => {
-                        terms.extend(tokenize(after));
-                        break;
+                        // An unbalanced quote is a broken
+                        // query, not a phrase to silently
+                        // drop/reinterpret.
+                        return Err("unbalanced quote in query".into());
                     }
                 }
             }
@@ -454,6 +456,9 @@ pub fn suggest_terms(history: &History, query: &str) -> Result<Vec<(String, Stri
         return Err("sensitive query is refused".into());
     }
     let (terms, _) = parse_query(query)?;
+    if terms.is_empty() {
+        return Err("query has no searchable terms".into());
+    }
     let index = Bm25Index::build(history);
     let mut out = Vec::new();
     for term in terms {
@@ -561,8 +566,9 @@ mod tests {
         assert!(bm25_search(&h, "", 10).is_err());
         assert!(bm25_search(&h, "!!!", 10).is_err());
         assert!(bm25_search(&h, &"x".repeat(2_000), 10).is_err());
-        let r = bm25_search(&h, "\"unclosed phrase hello", 10).unwrap();
-        assert_eq!(r.hits.len(), 1);
+        // Proof round 18: an unbalanced quote is refused,
+        // not silently reinterpreted as plain terms.
+        assert!(bm25_search(&h, "\"unclosed phrase hello", 10).is_err());
         let r2 = bm25_search(&h, "hello hello hello", 10).unwrap();
         assert_eq!(r2.hits[0].contributions.len(), 1);
         assert_eq!(tokenize("Héllo, WÖRLD! a1"), vec!["héllo", "wörld", "a1"]);

@@ -231,7 +231,10 @@ pub fn plan_handoff(
             ids.len()
         ));
     }
-    let ttl = ttl_secs.clamp(0, 7 * 24 * 3600);
+    if !(0..=7 * 24 * 3600).contains(&ttl_secs) {
+        return Err("handoff ttl must be within 0..=604800 seconds".into());
+    }
+    let ttl = ttl_secs;
     let mut candidates: Vec<&Entry> = Vec::new();
     let mut scan_truncated = false;
     if ids.is_empty() {
@@ -301,10 +304,11 @@ pub fn plan_handoff(
             plan.truncated = true;
             break;
         }
-        // An empty hand-built entry is not a model entry
-        // and `validate_plan` refuses it; never plan one
-        // (silently absent, like sensitive/unknown ids).
-        if entry.text.is_empty() {
+        // An empty/whitespace hand-built entry, or id 0,
+        // is not a model entry and `validate_plan`
+        // refuses it; never plan one (silently absent,
+        // like sensitive/unknown ids).
+        if entry.id == 0 || entry.text.trim().is_empty() {
             continue;
         }
         let bytes = entry.text.len();
@@ -365,6 +369,9 @@ fn validate_plan(plan: &HandoffPlan) -> Result<(), String> {
     let mut frames = 0usize;
     let mut bytes = 0u64;
     for entry in &plan.entries {
+        if entry.id == 0 {
+            return Err("plan lists entry 0".into());
+        }
         if !seen.insert(entry.id) {
             return Err(format!("plan lists entry {} twice", entry.id));
         }
@@ -825,9 +832,10 @@ mod tests {
         // Duplicate ids collapse; unknown ids are silent.
         let plan = plan_handoff(&history, &[1, 1, 999], HandoffChannel::Lan, 60, 0).unwrap();
         assert_eq!(plan.entries.len(), 1);
-        // Absurd TTL clamps instead of overflowing.
-        let plan =
-            plan_handoff(&history, &[], HandoffChannel::Lan, i64::MAX, i64::MAX - 10).unwrap();
+        // Absurd TTL refuses instead of clamping; a valid
+        // TTL near i64::MAX still saturates the expiry.
+        assert!(plan_handoff(&history, &[], HandoffChannel::Lan, i64::MAX, 0).is_err());
+        let plan = plan_handoff(&history, &[], HandoffChannel::Lan, 60, i64::MAX - 10).unwrap();
         assert_eq!(plan.expires_unix, i64::MAX);
     }
 }

@@ -258,9 +258,12 @@ pub fn strip_ansi_escapes(text: &str) -> (String, usize) {
                         }
                     }
                 }
-                Some(']') => {
+                Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
-                    // OSC: until BEL or ST (ESC \).
+                    // OSC/DCS/SOS/PM/APC string sequences:
+                    // until BEL or ST (ESC \). The payload
+                    // is terminal-directed data, never text
+                    // to keep in the cleaned output.
                     let mut prev = '\0';
                     for next in chars.by_ref() {
                         if next == '\u{7}' || (prev == '\u{1b}' && next == '\\') {

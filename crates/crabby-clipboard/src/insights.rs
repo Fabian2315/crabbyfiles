@@ -1219,17 +1219,34 @@ pub fn explain_query(query: &str) -> QueryExplanation {
     let mut warnings = Vec::new();
     let mut terms = Vec::new();
     let mut rest = String::new();
+    let mut empty_phrases = 0usize;
+    let mut truncated = false;
     let mut chars = query.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '"' {
-            let phrase: String = chars.by_ref().take_while(|c| *c != '"').collect();
+            // Bounded phrase collection: a phrase flood
+            // must not allocate per phrase past the term
+            // cap, and one phrase is capped in length.
+            let mut phrase = String::new();
+            for pc in chars.by_ref() {
+                if pc == '"' {
+                    break;
+                }
+                if phrase.len() < 4096 {
+                    phrase.push(pc);
+                } else {
+                    truncated = true;
+                }
+            }
             // `take_while` consumed the closing quote if one
             // existed; detect the unterminated case by
             // checking whether input remains is unreliable
             // (a closing quote can be the last char), so
             // count quotes in the original instead below.
             if phrase.trim().is_empty() {
-                warnings.push("empty quoted phrase is ignored".into());
+                empty_phrases += 1;
+            } else if terms.len() >= MAX_EXPLAIN_TERMS {
+                truncated = true;
             } else {
                 terms.push(QueryTerm {
                     raw: format!("\"{}\"", phrase.to_lowercase()),
@@ -1239,10 +1256,22 @@ pub fn explain_query(query: &str) -> QueryExplanation {
                     valid: true,
                 });
             }
-            rest.push(' ');
-        } else {
+            if rest.len() < 131_072 {
+                rest.push(' ');
+            }
+        } else if rest.len() < 131_072 {
             rest.push(c);
+        } else {
+            truncated = true;
         }
+    }
+    if empty_phrases > 0 {
+        warnings.push("empty quoted phrase is ignored".into());
+    }
+    if truncated {
+        warnings.push(format!(
+            "query truncated to the first {MAX_EXPLAIN_TERMS} terms for explanation"
+        ));
     }
     if query.matches('"').count() % 2 == 1 {
         warnings.push("unterminated quote: the rest of the query is treated as one phrase".into());
@@ -1303,6 +1332,12 @@ pub fn explain_query(query: &str) -> QueryExplanation {
                 "minbytes:{min} is above maxbytes:{max}; nothing can match"
             ));
         }
+    }
+    // Warnings are bounded too: a duplicate-term flood
+    // must not produce an unbounded report.
+    if warnings.len() > 64 {
+        warnings.truncate(63);
+        warnings.push("further explanation warnings omitted".into());
     }
     QueryExplanation {
         matches_everything: terms.is_empty(),

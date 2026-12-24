@@ -954,12 +954,12 @@ fn ranked_terms(
     terms
 }
 
-/// TF-IDF topic report. `limit` bounds each term list and
-/// is clamped to `1..=MAX_LEAP15_LISTED`; a zero limit is
-/// refused rather than silently producing an empty report.
+/// TF-IDF topic report. `limit` bounds each term list
+/// and must be within `1..=MAX_LEAP15_LISTED`; an
+/// out-of-range limit is refused, not clamped.
 pub fn topic_report(history: &History, limit: usize) -> Result<TopicReport, String> {
-    if limit == 0 {
-        return Err("topic limit must be at least 1".into());
+    if limit == 0 || limit > MAX_LEAP15_LISTED {
+        return Err("topic limit must be within 1..=256".into());
     }
     let visible = visible_entries(history);
     let (stats, total_tokens, entries_with_terms, truncated) = scan_topics(&visible);
@@ -1041,8 +1041,8 @@ pub fn topic_report(history: &History, limit: usize) -> Result<TopicReport, Stri
 /// text-derived values returned, and only because the
 /// entry is non-sensitive.
 pub fn entry_keywords(history: &History, id: u64, limit: usize) -> Result<Vec<TopicTerm>, String> {
-    if limit == 0 {
-        return Err("keyword limit must be at least 1".into());
+    if limit == 0 || limit > MAX_LEAP15_LISTED {
+        return Err("keyword limit must be within 1..=256".into());
     }
     let visible = visible_entries(history);
     let Some(entry) = visible.iter().find(|e| e.id == id) else {
