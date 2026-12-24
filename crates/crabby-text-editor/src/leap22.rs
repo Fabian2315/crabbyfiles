@@ -1737,6 +1737,22 @@ pub fn fingerprint_message(message: &str) -> String {
             _ => None,
         }
     }
+    // Bare (no `Authorization:` context) scheme words that
+    // arm redaction on their own. The ambiguous proof23
+    // additions (`token`, `signature`, `jwt`, …) are
+    // ordinary/sensitive words outside that context:
+    // `token bucket refilled` must stay readable
+    // (proof15 guard), while `Authorization: Token <x>`
+    // still redacts via `auth_scheme` above.
+    fn bare_auth_scheme(word: &str) -> Option<bool> {
+        let scheme = word.trim_matches(wrapper).to_ascii_lowercase();
+        match scheme.as_str() {
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" => Some(false),
+            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
+            | "scram-sha-256" => Some(true),
+            _ => None,
+        }
+    }
     fn email_like(value: &str) -> bool {
         // `<>`/`{}`/quotes included: `<alice@example.com>`
         // leaked because the angle brackets were not trimmed
@@ -2242,7 +2258,7 @@ pub fn fingerprint_message(message: &str) -> String {
         // prose, not a bare key: let `<str>` handling take
         // it (handled above).
         let bare = t.trim_matches(wrapper);
-        if let Some(params) = auth_scheme(bare) {
+        if let Some(params) = bare_auth_scheme(bare) {
             out.push(scheme_name(bare));
             redact_next = true;
             auth_params = params;
