@@ -140,13 +140,48 @@ fn luma(canvas: &Canvas) -> Option<Vec<f32>> {
             .pixels
             .iter()
             .map(|&px| {
+                // Alpha-weighted: invisible stored RGB votes
+                // for no edge.
+                let a = ((px >> 24) & 0xff) as f32 / 255.0;
                 let r = ((px >> 16) & 0xff) as f32;
                 let g = ((px >> 8) & 0xff) as f32;
                 let b = (px & 0xff) as f32;
-                (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 * a
             })
             .collect(),
     )
+}
+
+/// Producer invariants for edge evidence (proof17):
+/// `edge_points` emits at most one point per pixel, with
+/// magnitude in `(0, 4*sqrt(2)]` and angle in `[-pi, pi]`.
+/// Forged evidence outside that must not vote.
+fn valid_edge(e: &EdgePoint) -> bool {
+    e.magnitude.is_finite()
+        && e.magnitude > 0.0
+        && e.magnitude <= 4.0 * std::f32::consts::SQRT_2
+        && e.angle.is_finite()
+        && (-std::f32::consts::PI..=std::f32::consts::PI).contains(&e.angle)
+}
+
+fn valid_line(l: &HoughLine) -> bool {
+    l.rho.is_finite()
+        && l.theta.is_finite()
+        && (0.0..std::f32::consts::PI).contains(&l.theta)
+        && l.votes >= 1
+        && (l.votes as usize) <= MAX_HOUGH_PIXELS
+}
+
+/// Dedupe by pixel, keeping the first report per pixel.
+fn dedupe_edges(edges: &[EdgePoint]) -> Vec<EdgePoint> {
+    let mut seen = std::collections::HashSet::with_capacity(edges.len());
+    let mut out = Vec::with_capacity(edges.len());
+    for &e in edges {
+        if seen.insert((e.x, e.y)) {
+            out.push(e);
+        }
+    }
+    out
 }
 
 /// Sobel edge points with magnitude at least `threshold`
@@ -192,7 +227,8 @@ pub fn edge_points(canvas: &Canvas, threshold: f32) -> Option<Vec<EdgePoint>> {
 /// `min_votes` survive non-maximum suppression (a peak must
 /// beat its 8 accumulator neighbours, with rho wraparound
 /// handled by theta mirroring). At most `max_lines`
-/// (clamped) strongest lines, sorted by votes.
+/// strongest lines, sorted by votes. Forged/duplicated
+/// edge evidence and out-of-range parameters refuse.
 pub fn hough_lines_from_edges(
     edges: &[EdgePoint],
     width: u32,
@@ -201,10 +237,24 @@ pub fn hough_lines_from_edges(
     min_votes: u32,
     max_lines: usize,
 ) -> Option<Vec<HoughLine>> {
-    if width == 0 || height == 0 || theta_steps == 0 {
+    if width == 0
+        || height == 0
+        || theta_steps == 0
+        || theta_steps > MAX_THETA_STEPS
+        || min_votes == 0
+        || max_lines == 0
+        || max_lines > MAX_DETECTIONS
+    {
         return None;
     }
-    let theta_steps = theta_steps.min(MAX_THETA_STEPS);
+    if edges
+        .iter()
+        .any(|e| !valid_edge(e) || e.x >= width || e.y >= height)
+    {
+        return None;
+    }
+    let edges = dedupe_edges(edges);
+    let edges = &edges[..];
     let diag = ((width as f64).powi(2) + (height as f64).powi(2)).sqrt();
     if diag > 8192.0 {
         return None;
@@ -249,7 +299,7 @@ pub fn hough_lines_from_edges(
     for ti in 0..theta_steps as i32 {
         for ri in 0..rho_bins as i32 {
             let votes = acc[ti as usize * rho_bins + ri as usize];
-            if votes < min_votes.max(1) {
+            if votes < min_votes {
                 continue;
             }
             let mut is_peak = true;
@@ -287,7 +337,7 @@ pub fn hough_lines_from_edges(
         }
     }
     peaks.sort_by(|a, b| b.votes.cmp(&a.votes));
-    peaks.truncate(max_lines.clamp(1, MAX_DETECTIONS));
+    peaks.truncate(max_lines);
     Some(peaks)
 }
 
@@ -322,12 +372,17 @@ pub fn line_segments(
     max_gap: f32,
     min_length: f32,
 ) -> Vec<LineSegment> {
-    if !tolerance.is_finite() || !max_gap.is_finite() || !min_length.is_finite() {
+    if edges.len() > MAX_HOUGH_PIXELS
+        || !valid_line(line)
+        || edges.iter().any(|e| !valid_edge(e))
+        || !(0.0..=64.0).contains(&tolerance)
+        || !(0.0..=4096.0).contains(&max_gap)
+        || !(0.0..=8192.0).contains(&min_length)
+    {
         return Vec::new();
     }
-    let tolerance = tolerance.clamp(0.1, 64.0);
-    let max_gap = max_gap.clamp(0.0, 4096.0);
-    let min_length = min_length.clamp(0.0, 8192.0);
+    let edges = dedupe_edges(edges);
+    let edges = &edges[..];
     let (c, s) = (line.theta.cos(), line.theta.sin());
     // Direction along the line.
     let (dx, dy) = (-s, c);
@@ -374,11 +429,18 @@ pub fn hough_circles(
     min_votes: u32,
     max_circles: usize,
 ) -> Option<Vec<HoughCircle>> {
+    if !(2..=MAX_CIRCLE_RADIUS).contains(&min_radius)
+        || max_radius < min_radius
+        || max_radius > MAX_CIRCLE_RADIUS
+        || radius_step == 0
+        || min_votes == 0
+        || max_circles == 0
+        || max_circles > MAX_DETECTIONS
+    {
+        return None;
+    }
     let edges = edge_points(canvas, edge_threshold)?;
     let (w, h) = (canvas.width as usize, canvas.height as usize);
-    let min_radius = min_radius.clamp(2, MAX_CIRCLE_RADIUS);
-    let max_radius = max_radius.clamp(min_radius, MAX_CIRCLE_RADIUS);
-    let radius_step = radius_step.max(1);
     let radii: Vec<u32> = (min_radius..=max_radius)
         .step_by(radius_step as usize)
         .collect();
@@ -428,7 +490,7 @@ pub fn hough_circles(
         for y in 0..h {
             for x in 0..w {
                 let votes = smoothed(ri, x, y);
-                if votes >= min_votes.max(1) {
+                if votes >= min_votes {
                     candidates.push(HoughCircle {
                         cx: x as f32,
                         cy: y as f32,
@@ -449,7 +511,7 @@ pub fn hough_circles(
         });
         if !suppressed {
             out.push(cand);
-            if out.len() >= max_circles.clamp(1, MAX_DETECTIONS) {
+            if out.len() >= max_circles {
                 break;
             }
         }
@@ -462,16 +524,13 @@ pub fn hough_circles(
 /// votes). `None` for fewer than 2 lines or a (near-)
 /// parallel family.
 pub fn vanishing_point(lines: &[HoughLine]) -> Option<(f32, f32)> {
-    if lines.len() < 2 || lines.len() > 4096 {
+    if lines.len() < 2 || lines.len() > 4096 || lines.iter().any(|l| !valid_line(l)) {
         return None;
     }
     // Normal equations for sum w (n.p - rho)^2.
     let (mut a, mut b, mut c, mut d, mut e) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for line in lines {
-        if !line.rho.is_finite() || !line.theta.is_finite() {
-            continue;
-        }
-        let wgt = (line.votes.max(1)) as f64;
+        let wgt = line.votes as f64;
         let (nx, ny) = (line.theta.cos() as f64, line.theta.sin() as f64);
         a += wgt * nx * nx;
         b += wgt * nx * ny;
@@ -502,10 +561,38 @@ pub fn vanishing_point_ransac(
     iterations: u32,
     seed: u64,
 ) -> Option<((f32, f32), usize)> {
-    if lines.len() < 2 || lines.len() > 4096 || !tolerance.is_finite() || tolerance <= 0.0 {
+    if lines.len() < 2
+        || lines.len() > 4096
+        || !(0.0..=256.0).contains(&tolerance)
+        || tolerance == 0.0
+        || lines.iter().any(|l| !valid_line(l))
+    {
         return None;
     }
-    let tolerance = tolerance.clamp(0.1, 256.0);
+    // Exact duplicates must not multiply inlier counts.
+    let mut deduped: Vec<HoughLine> = Vec::with_capacity(lines.len());
+    for &l in lines {
+        if !deduped.contains(&l) {
+            deduped.push(l);
+        }
+    }
+    if deduped.len() < 2 {
+        return None;
+    }
+    let lines = &deduped[..];
+    // Charge iterations x lines (proof round 8): each
+    // was capped separately (100k x 4096), and every
+    // inlier scan recomputed cos/sin per line. Normals
+    // are precomputed once and iterations clamp to the
+    // product budget.
+    const MAX_RANSAC_WORK: usize = 33_554_432;
+    let iterations = iterations
+        .clamp(1, 100_000)
+        .min((MAX_RANSAC_WORK / lines.len()).max(1) as u32);
+    let normals: Vec<(f32, f32)> = lines
+        .iter()
+        .map(|l| (l.theta.cos(), l.theta.sin()))
+        .collect();
     let mut state = seed.max(1);
     let mut next = move || {
         state ^= state << 13;
@@ -513,9 +600,10 @@ pub fn vanishing_point_ransac(
         state ^= state << 17;
         state
     };
-    let intersect = |l1: &HoughLine, l2: &HoughLine| -> Option<(f32, f32)> {
-        let (a1, b1) = (l1.theta.cos(), l1.theta.sin());
-        let (a2, b2) = (l2.theta.cos(), l2.theta.sin());
+    let intersect = |i: usize, j: usize| -> Option<(f32, f32)> {
+        let (l1, l2) = (&lines[i], &lines[j]);
+        let (a1, b1) = normals[i];
+        let (a2, b2) = normals[j];
         let det = a1 * b2 - a2 * b1;
         if det.abs() < 1e-6 {
             return None;
@@ -526,13 +614,13 @@ pub fn vanishing_point_ransac(
         ))
     };
     let mut best: Option<((f32, f32), Vec<usize>)> = None;
-    for _ in 0..iterations.clamp(1, 100_000) {
+    for _ in 0..iterations {
         let i = (next() % lines.len() as u64) as usize;
         let j = (next() % lines.len() as u64) as usize;
         if i == j {
             continue;
         }
-        let Some(point) = intersect(&lines[i], &lines[j]) else {
+        let Some(point) = intersect(i, j) else {
             continue;
         };
         if point.0.abs() > 1e6 || point.1.abs() > 1e6 {
@@ -541,7 +629,10 @@ pub fn vanishing_point_ransac(
         let inliers: Vec<usize> = lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.distance(point.0, point.1).abs() <= tolerance)
+            .filter(|(idx, l)| {
+                let (nx, ny) = normals[*idx];
+                (point.0 * nx + point.1 * ny - l.rho).abs() <= tolerance
+            })
             .map(|(idx, _)| idx)
             .collect();
         if best.as_ref().map_or(true, |(_, b)| inliers.len() > b.len()) {
@@ -650,7 +741,7 @@ pub fn symmetry_axis(canvas: &Canvas) -> Option<SymmetryReport> {
 }
 
 /// Dominant gradient orientations: magnitude-weighted
-/// histogram over `[0, pi)` with `bins` bins (clamped),
+/// histogram over `[0, pi)` with `bins` bins,
 /// returning `(angle_radians, weight_fraction)` peaks
 /// sorted by weight, at most `max_peaks`.
 pub fn dominant_orientations(
@@ -659,8 +750,10 @@ pub fn dominant_orientations(
     bins: usize,
     max_peaks: usize,
 ) -> Option<Vec<(f32, f32)>> {
+    if !(4..=360).contains(&bins) || max_peaks == 0 || max_peaks > 64 {
+        return None;
+    }
     let edges = edge_points(canvas, edge_threshold)?;
-    let bins = bins.clamp(4, 360);
     let mut hist = vec![0.0f64; bins];
     for e in &edges {
         // Edge direction is gradient + 90 degrees.
@@ -684,7 +777,7 @@ pub fn dominant_orientations(
         })
         .collect();
     peaks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    peaks.truncate(max_peaks.clamp(1, 64));
+    peaks.truncate(max_peaks);
     Some(peaks)
 }
 

@@ -108,7 +108,7 @@ pub fn canonical_journal_path(state_dir: Option<&str>) -> Result<PathBuf, String
                 ));
             }
             refuse_control_chars(STATE_DIR_ENV, dir)?;
-            if !Path::new(dir).is_absolute() {
+            if !Path::new(dir).has_root() {
                 return Err(format!(
                     "journal-placement: {STATE_DIR_ENV} {dir:?} is relative; canonical placement must not depend on the working directory"
                 ));

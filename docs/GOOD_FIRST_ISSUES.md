@@ -27,24 +27,41 @@ comment to claim it, ship a small PR.
   permission to quote).
 - Launch partners/creators: see crabbyfiles.com/creators.
 
-## Live issues (2026-12-15)
+## Live issues
 
-- [#2 macOS real-hardware report](https://github.com/crabbyfiles/crabbyfiles/issues/2) — unclaimed
-- [#3 Wayland real-compositor report](https://github.com/crabbyfiles/crabbyfiles/issues/3) — unclaimed
-- [#4 Samba/Windows SMB interop](https://github.com/crabbyfiles/crabbyfiles/issues/4) — unclaimed (`help wanted`)
-- [#5 Translation review, one catalog](https://github.com/crabbyfiles/crabbyfiles/issues/5) — unclaimed
-- [#6 Keyboard shortcuts table](https://github.com/crabbyfiles/crabbyfiles/issues/6) — claimed by Rutonzu, PR #8 open
-- [#7 Arch makepkg + namcap](https://github.com/crabbyfiles/crabbyfiles/issues/7) — unclaimed
-- [#9 Orca screen-reader pass](https://github.com/crabbyfiles/crabbyfiles/issues/9) — unclaimed
-- [#10 Parser truncation/mutation tests](https://github.com/crabbyfiles/crabbyfiles/issues/10) — unclaimed
-- [#11 Screenshot refresh 100%/125%/150%](https://github.com/crabbyfiles/crabbyfiles/issues/11) — unclaimed
+Start here: [#753 Start here: contribute with or without an LLM](https://github.com/crabbyfiles/crabbyfiles/issues/753) (pinned).
 
-Comment on an issue to claim it; a maintainer assigns it so two
-people do not duplicate work. First-time fork PRs show CI as
-`action_required` until a maintainer approves the run — that is
-GitHub policy, not a failure. The full fixing plan behind these
-issues is `docs/FIXING_BACKLOG.md`; credit rules are in
-`CONTRIBUTORS.md`.
+`agent-ready` issues are scoped so an LLM can execute them cold
+(goal, exact scope, acceptance checklist, verify commands);
+`human-needed` issues need real hardware. Per-app labels
+(`app:files`, `app:mail`, …) let you pick the app you use most.
+Claim by commenting "claiming"; first response within 48 hours;
+human and agent credited by name. See `AGENTS.md` and
+https://crabbyfiles.com/contribute.
+
+Agent-ready seed pool (open as of 2026-12-22):
+
+- [Files: Windows name-audit property tests](https://github.com/crabbyfiles/crabbyfiles/issues/754)
+- [Backup: restore-fidelity diff on Linux](https://github.com/crabbyfiles/crabbyfiles/issues/771)
+- [Suite i18n: French catalog native-speaker review (slice of #5)](https://github.com/crabbyfiles/crabbyfiles/issues/774)
+- [Suite i18n: Arabic RTL + truncation screenshot QA (slice of #5/#11)](https://github.com/crabbyfiles/crabbyfiles/issues/775)
+- [Terminal docs-vs-code: README keybindings verified](https://github.com/crabbyfiles/crabbyfiles/issues/776)
+- [Paint screenshots: 125%/150% scale trio refresh (slice of #11)](https://github.com/crabbyfiles/crabbyfiles/issues/777)
+
+Human-needed / umbrella issues:
+
+- [#2 macOS real-hardware report](https://github.com/crabbyfiles/crabbyfiles/issues/2)
+- [#3 Wayland real-compositor report](https://github.com/crabbyfiles/crabbyfiles/issues/3)
+- [#4 Samba/Windows SMB interop](https://github.com/crabbyfiles/crabbyfiles/issues/4)
+- [#5 Translation review, one catalog](https://github.com/crabbyfiles/crabbyfiles/issues/5)
+- [#7 Arch makepkg + namcap](https://github.com/crabbyfiles/crabbyfiles/issues/7)
+- [#9 Orca screen-reader pass](https://github.com/crabbyfiles/crabbyfiles/issues/9)
+- [#10 Parser truncation/mutation tests](https://github.com/crabbyfiles/crabbyfiles/issues/10)
+- [#11 Screenshot refresh 100%/125%/150%](https://github.com/crabbyfiles/crabbyfiles/issues/11)
+
+First-time fork PRs show CI as `action_required` until a
+maintainer approves the run — that is GitHub policy, not a
+failure. Credit rules are in `CONTRIBUTORS.md`.
 
 ## Good first issues (seed list)
 

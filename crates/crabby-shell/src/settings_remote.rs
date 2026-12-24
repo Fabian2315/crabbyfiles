@@ -71,6 +71,7 @@ pub enum RemoteError {
     InvalidExpiryHours(u32),
     AssistanceWithoutPassword,
     TextTooLong(usize),
+    DuplicateKey(String),
 }
 
 impl std::fmt::Display for RemoteError {
@@ -101,6 +102,9 @@ impl std::fmt::Display for RemoteError {
             }
             RemoteError::TextTooLong(n) => {
                 write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")
+            }
+            RemoteError::DuplicateKey(k) => {
+                write!(f, "duplicate remote settings key: {k}")
             }
         }
     }
@@ -178,6 +182,15 @@ impl RemoteDesktopSettings {
     }
 
     pub fn remove_allowed_user(&mut self, user: &str) -> Result<(), RemoteError> {
+        // Removing the last user while enabled would break
+        // validate()'s invariant and leave a false-ready
+        // exposure (proof18): refuse, state unchanged.
+        if self.enabled
+            && self.allowed_users.len() == 1
+            && self.allowed_users.iter().any(|u| u == user)
+        {
+            return Err(RemoteError::DesktopWithoutUsers);
+        }
         let before = self.allowed_users.len();
         self.allowed_users.retain(|u| u != user);
         if self.allowed_users.len() == before {
@@ -342,7 +355,22 @@ impl RemoteSettings {
         }
         let mut s = RemoteSettings::default();
         let mut skipped = 0usize;
+        // Scalar keys are single-assignment: an appended
+        // duplicate must not flip enabled/NLA/password
+        // posture last-wins. allowed_user stays repeatable.
+        let mut seen_scalars: Vec<&str> = Vec::new();
         for line in text.lines() {
+            if let Some((key, _)) = line.trim().split_once('=') {
+                if key != "remote.desktop.allowed_user"
+                    && key.starts_with("remote.")
+                    && seen_scalars.contains(&key)
+                {
+                    return Err(RemoteError::DuplicateKey(key.to_string()));
+                }
+                if key != "remote.desktop.allowed_user" {
+                    seen_scalars.push(key);
+                }
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -631,5 +659,41 @@ mod rows_tests {
             enabled.kind,
             crate::settings::RowKind::Toggle { on: false, .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_duplicate_security_keys_refused() {
+        let text = "remote.desktop.enabled=false\nremote.desktop.enabled=true\nremote.desktop.require_network_level_auth=true\nremote.desktop.require_network_level_auth=false\nremote.desktop.allowed_user=mallory\n";
+        assert!(
+            RemoteSettings::from_text(text).is_err(),
+            "appended duplicates flipped remote security posture"
+        );
+        let text2 = "remote.assistance.enabled=false\nremote.assistance.enabled=true\n";
+        assert!(RemoteSettings::from_text(text2).is_err());
+        // Repeatable allowed_user still works.
+        let ok = "remote.desktop.allowed_user=alice\nremote.desktop.allowed_user=bob\n";
+        assert!(RemoteSettings::from_text(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_remove_last_user_while_enabled_refused() {
+        let mut s = RemoteDesktopSettings::default();
+        s.add_allowed_user("alice").unwrap();
+        s.enabled = true;
+        assert!(s.remove_allowed_user("alice").is_err());
+        assert_eq!(s.allowed_users, vec!["alice".to_string()]);
+        assert!(s.validate().is_ok());
+        // Disabled: removal is fine.
+        s.enabled = false;
+        assert!(s.remove_allowed_user("alice").is_ok());
     }
 }

@@ -906,6 +906,7 @@ impl SemanticApp for TaskManagerApp {
                                     ("comment", Json::s(&a.comment)),
                                     // Empty unless host enabled cmdline reads.
                                     ("exec", Json::s(&a.exec)),
+                                    ("kind", Json::s(a.kind)),
                                     ("source", Json::s(a.source)),
                                     ("status", Json::s(a.status)),
                                     ("enabled", Json::Bool(a.enabled)),

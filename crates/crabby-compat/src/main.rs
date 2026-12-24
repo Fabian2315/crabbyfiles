@@ -107,8 +107,8 @@ use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
     parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
     plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
-    register_image_path, save_image_registry_file, valid_snapshot_name, validate_backing_chain,
-    ImageFormat, ImagePlan, Snapshot, SnapshotKind,
+    register_image_path, save_image_registry_file, valid_snapshot_name,
+    validate_backing_chain_detailed, ImageFormat, ImagePlan, Snapshot, SnapshotKind,
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
 use crabby_compat::{
@@ -9343,8 +9343,13 @@ fn main() -> ExitCode {
                     println!("backing file: {backing}");
                 }
             }
-            match validate_backing_chain(&path) {
-                Ok(chain) => println!("backing chain: {} image(s), ok", chain.len()),
+            match validate_backing_chain_detailed(&path) {
+                Ok((chain, chain_warnings)) => {
+                    println!("backing chain: {} image(s), ok", chain.len());
+                    for w in &chain_warnings {
+                        println!("warning: {w}");
+                    }
+                }
                 Err(e) => println!("backing chain: {e}"),
             }
             for w in &got.warnings {

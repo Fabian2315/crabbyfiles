@@ -625,7 +625,7 @@ pub enum QmpMessage {
 /// greeting (`QMP` key), return, error, or event; anything else —
 /// including a message carrying two of those keys — is refused.
 pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
-    let value = parse_json(line.trim())?;
+    let value = parse_json(line)?; // JSON whitespace only; Unicode trim would repair NBSP/FF padding
     let Json::Object(_) = value else {
         return Err("QMP message is not a JSON object".into());
     };
@@ -662,17 +662,42 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
             return Err(format!("QMP message has unexpected keys {keys:?}"));
         }
     }
+    // Inner exactness: greeting/version/error/timestamp objects
+    // carry exactly their documented keys. Extra inner keys are
+    // the same desync signal as extra top-level keys.
+    fn exact_keys(v: &Json, want: &[&str]) -> bool {
+        match v {
+            Json::Object(pairs) => {
+                let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+                keys.sort_unstable();
+                keys == want
+            }
+            _ => false,
+        }
+    }
     let id = match value.get("id") {
         Some(v) => Some(v.as_u64().ok_or("QMP id is not a non-negative integer")?),
         None => None,
     };
     if let Some(greeting) = value.get("QMP") {
+        if !exact_keys(greeting, &["capabilities", "version"])
+            || !greeting
+                .get("version")
+                .is_some_and(|v| exact_keys(v, &["major", "micro", "minor"]))
+        {
+            return Err("QMP greeting has unexpected inner keys".into());
+        }
         let version = greeting
             .get("version")
             .and_then(|v| {
                 let major = v.get("major")?.as_u64()?;
                 let minor = v.get("minor")?.as_u64()?;
                 let micro = v.get("micro")?.as_u64()?;
+                // A version component in the billions is a
+                // forged greeting, not a QEMU release.
+                if major == 0 || major > 9999 || minor > 9999 || micro > 9999 {
+                    return None;
+                }
                 Some(format!("{major}.{minor}.{micro}"))
             })
             .ok_or("QMP greeting lacks a numeric version")?;
@@ -686,10 +711,17 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
                             .ok_or_else(|| "QMP capability is not a string".to_string())
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if caps.iter().any(|c| c.is_empty())
+                if caps.len() > 64
+                    || caps.iter().any(|c| {
+                        c.is_empty()
+                            || c.len() > 64
+                            || !c.chars().all(|ch| {
+                                ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
+                            })
+                    })
                     || caps.iter().enumerate().any(|(i, c)| caps[..i].contains(c))
                 {
-                    return Err("QMP capabilities are empty or duplicated".into());
+                    return Err("QMP capabilities are empty, duplicated, or malformed".into());
                 }
                 caps
             }
@@ -707,6 +739,9 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
         });
     }
     if let Some(error) = value.get("error") {
+        if !exact_keys(error, &["class", "desc"]) {
+            return Err("QMP error has unexpected inner keys".into());
+        }
         let class = error
             .get("class")
             .and_then(Json::as_str)
@@ -717,8 +752,14 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
             .and_then(Json::as_str)
             .ok_or("QMP error lacks a desc")?
             .to_string();
-        if class.is_empty() || desc.is_empty() {
-            return Err("QMP error class/desc must not be empty".into());
+        if class.is_empty()
+            || class.len() > 64
+            || !class.chars().all(|c| c.is_ascii_alphanumeric())
+            || desc.is_empty()
+            || desc.len() > 1024
+            || desc.chars().any(|c| c.is_control())
+        {
+            return Err("QMP error class/desc is empty or malformed".into());
         }
         return Ok(QmpMessage::Error { id, class, desc });
     }
@@ -740,6 +781,9 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
     let seconds = match value.get("timestamp") {
         None => None,
         Some(t) => {
+            if !exact_keys(t, &["microseconds", "seconds"]) {
+                return Err("QMP event timestamp has unexpected inner keys".into());
+            }
             let seconds = t
                 .get("seconds")
                 .and_then(Json::as_u64)
@@ -754,6 +798,13 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
             Some(seconds)
         }
     };
+    // Event data, when present, is an object in QMP; a scalar
+    // or array payload is a desynced stream.
+    if let Some(data) = value.get("data") {
+        if !matches!(data, Json::Object(_)) {
+            return Err("QMP event data is not an object".into());
+        }
+    }
     Ok(QmpMessage::Event { name, seconds })
 }
 
@@ -888,10 +939,10 @@ impl QmpSession {
 /// into an allowlisted command. Used by the transcript checker so
 /// a capture cannot claim a command Crabby would never send.
 pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
-    let value = parse_json(line.trim())?;
-    // Exact shape Crabby sends: execute/id[/arguments]. Extra
-    // keys (notably "oob", which changes execution semantics)
-    // mean the capture is not the planned command.
+    let value = parse_json(line)?; // JSON whitespace only; Unicode trim would repair NBSP/FF padding
+                                   // Exact shape Crabby sends: execute/id[/arguments]. Extra
+                                   // keys (notably "oob", which changes execution semantics)
+                                   // mean the capture is not the planned command.
     if let Json::Object(pairs) = &value {
         let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         keys.sort_unstable();
@@ -1295,5 +1346,62 @@ mod proof2_tests {
         .is_err());
         assert!(parse_message(r#"{"return":{},"id":1,"extra":2}"#).is_err());
         assert!(parse_message(r#"{"error":{"class":"","desc":"x"},"id":1}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_inner_message_shapes_exact() {
+        for bad in [
+            // Extra keys inside greeting/version/error/timestamp:
+            // top-level exactness must not stop one level down.
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":[],"extra":1}}"#,
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0,"extra":1},"capabilities":[]}}"#,
+            r#"{"QMP":{"version":{"major":999999999,"minor":1,"micro":0},"capabilities":[]}}"#,
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":["oob extra"]}}"#,
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":["oob\nSTOP"]}}"#,
+            r#"{"error":{"class":"GenericError","desc":"x","extra":1},"id":1}"#,
+            r#"{"error":{"class":"Bad Class!","desc":"x"},"id":1}"#,
+            "{\"error\":{\"class\":\"GenericError\",\"desc\":\"x\\nforged\"},\"id\":1}",
+            r#"{"event":"STOP","timestamp":{"seconds":1,"microseconds":0,"extra":1}}"#,
+            r#"{"event":"STOP","data":[1,2]}"#,
+            r#"{"event":"STOP","data":"x"}"#,
+        ] {
+            assert!(parse_message(bad).is_err(), "{bad}");
+        }
+        // Capability flood is capped, not retained unbounded.
+        let caps = (0..300)
+            .map(|i| format!("\"cap{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            r#"{{"QMP":{{"version":{{"major":9,"minor":1,"micro":0}},"capabilities":[{caps}]}}}}"#
+        );
+        assert!(parse_message(&line).is_err());
+    }
+
+    #[test]
+    fn proof162_qmp_padding_json_whitespace_only() {
+        const GREETING: &str =
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":["oob"]}}"#;
+        for pad in ["\u{a0}", "\u{c}", "\u{b}", "\u{1680}", "\u{202e}"] {
+            assert!(
+                parse_message(&format!("{pad}{GREETING}")).is_err(),
+                "pad {pad:?}"
+            );
+            assert!(
+                parse_message(&format!("{GREETING}{pad}")).is_err(),
+                "pad {pad:?}"
+            );
+            assert!(
+                parse_outbound(&format!("{pad}{{\"execute\":\"cont\",\"id\":1}}")).is_err(),
+                "pad {pad:?}"
+            );
+        }
+        // JSON whitespace (space/tab/CR) around a line still parses.
+        assert!(parse_message(&format!(" \t{GREETING}\r")).is_ok());
+        assert!(parse_outbound(" {\"execute\":\"cont\",\"id\":1}\t").is_ok());
     }
 }

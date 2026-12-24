@@ -45,6 +45,15 @@ use crate::imaging::{argb_to_lab, contrast_ratio, delta_e_2000, is_consistent_ca
 pub const MAX_AUDIT_COLORS: usize = 256;
 /// Most pairs retained in a report (worst first).
 pub const MAX_REPORT_PAIRS: usize = 512;
+/// Most pixels one canvas simulation/daltonize pass
+/// processes. A consistent canvas can be 8192x8192
+/// (67M px); without this cap each call allocated a
+/// 256 MiB copy, where sibling modules cap at 16.7M px.
+pub const MAX_ACCESS_PIXELS: usize = 16_777_216;
+
+fn canvas_ok(canvas: &Canvas) -> bool {
+    is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_ACCESS_PIXELS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionDeficiency {
@@ -135,6 +144,30 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+/// Fully transparent colours are canonical transparent
+/// black: stored RGB is invisible and must not drive a
+/// simulation, an audit verdict, or a gamut answer
+/// (proof round 5).
+fn canonical(color: u32) -> u32 {
+    if color >> 24 == 0 {
+        0
+    } else {
+        color
+    }
+}
+
+/// Effective colour for verdicts: premultiplied over
+/// black, extending proof5's alpha-0 = black. Without
+/// this, alpha-1 white vs alpha-1 black audits as
+/// 21:1 AAA although both are 99.6% transparent
+/// (proof17). Alpha-preserving transforms
+/// (simulate/daltonize) do not use this.
+fn effective(color: u32) -> u32 {
+    let (alpha, srgb) = channels(color);
+    let k = alpha as f32 / 255.0;
+    pack(0xff, [srgb[0] * k, srgb[1] * k, srgb[2] * k])
+}
+
 fn channels(color: u32) -> (u32, [f32; 3]) {
     (
         color >> 24,
@@ -165,6 +198,7 @@ fn simulate_linear(rgb: [f32; 3], deficiency: VisionDeficiency, severity: f32) -
 /// `severity` (0 = unchanged, 1 = full dichromacy; NaN
 /// means 1). Alpha is preserved.
 pub fn simulate_color(color: u32, deficiency: VisionDeficiency, severity: f32) -> u32 {
+    let color = canonical(color);
     let severity = sanitize_severity(severity);
     if severity == 0.0 {
         return color;
@@ -192,7 +226,9 @@ pub fn simulate_canvas(
     deficiency: VisionDeficiency,
     severity: f32,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    // Refuse out-of-range severity instead of clamping /
+    // defaulting it into a different simulation (proof18).
+    if !canvas_ok(canvas) || !(0.0..=1.0).contains(&severity) {
         return None;
     }
     let pixels = canvas
@@ -209,6 +245,7 @@ pub fn simulate_canvas(
 /// for tritan the blue error into red/green. `strength`
 /// 0..=1 (NaN = 1) scales the correction.
 pub fn daltonize_color(color: u32, deficiency: VisionDeficiency, strength: f32) -> u32 {
+    let color = canonical(color);
     let strength = if strength.is_nan() {
         1.0
     } else {
@@ -264,7 +301,7 @@ pub fn daltonize_canvas(
     deficiency: VisionDeficiency,
     strength: f32,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !canvas_ok(canvas) || !(0.0..=1.0).contains(&strength) {
         return None;
     }
     let pixels = canvas
@@ -304,16 +341,29 @@ pub struct ContrastAudit {
 }
 
 /// Audit every unordered palette pair for WCAG contrast.
-/// Palettes past [`MAX_AUDIT_COLORS`] are truncated to the
-/// cap (reported via `colors`); fewer than 2 colours yields
-/// an empty audit, not an error.
+/// Palettes past [`MAX_AUDIT_COLORS`] are refused whole
+/// (empty pairs, zero pass counts, `truncated` set, honest
+/// `colors`/`total_pairs`): auditing only a prefix reported
+/// pass counts for a different palette (proof18). Fewer
+/// than 2 colours yields an empty audit, not an error.
 pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
-    let colors = &colors[..colors.len().min(MAX_AUDIT_COLORS)];
+    if colors.len() > MAX_AUDIT_COLORS {
+        let n = colors.len();
+        return ContrastAudit {
+            colors: n,
+            pairs: Vec::new(),
+            total_pairs: n.saturating_mul(n - 1) / 2,
+            aa_normal_pass: 0,
+            aa_large_pass: 0,
+            aaa_normal_pass: 0,
+            truncated: true,
+        };
+    }
     let mut pairs = Vec::new();
     let (mut aa, mut aa_large, mut aaa) = (0usize, 0usize, 0usize);
     for i in 0..colors.len() {
         for j in (i + 1)..colors.len() {
-            let ratio = contrast_ratio(colors[i], colors[j]);
+            let ratio = contrast_ratio(effective(colors[i]), effective(colors[j]));
             let pair = ContrastPair {
                 foreground: i,
                 background: j,
@@ -351,6 +401,7 @@ pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
 /// its contrast ratio — the common "label on a swatch"
 /// decision, made by the numbers.
 pub fn best_text_on(background: u32) -> (u32, f32) {
+    let background = effective(background);
     let on_black = contrast_ratio(0xff00_0000, background);
     let on_white = contrast_ratio(0xffff_ffff, background);
     if on_black >= on_white {
@@ -383,21 +434,22 @@ pub fn confusable_pairs(
     distinct: f32,
     collapsed: f32,
 ) -> Vec<ConfusablePair> {
-    let colors = &colors[..colors.len().min(MAX_AUDIT_COLORS)];
-    let distinct = if distinct.is_nan() {
-        10.0
-    } else {
-        distinct.max(0.0)
-    };
-    let collapsed = if collapsed.is_nan() {
-        5.0
-    } else {
-        collapsed.max(0.0)
-    };
-    let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(c)).collect();
+    // Over-cap palettes and invalid thresholds are refused
+    // whole (empty): a prefix scan or a defaulted/clamped
+    // threshold reported pairs for a different request
+    // (proof18).
+    if colors.len() > MAX_AUDIT_COLORS
+        || !distinct.is_finite()
+        || !collapsed.is_finite()
+        || distinct < 0.0
+        || collapsed < 0.0
+    {
+        return Vec::new();
+    }
+    let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(effective(c))).collect();
     let sim_labs: Vec<Lab> = colors
         .iter()
-        .map(|&c| argb_to_lab(simulate_color(c, deficiency, 1.0)))
+        .map(|&c| argb_to_lab(effective(simulate_color(c, deficiency, 1.0))))
         .collect();
     let mut out = Vec::new();
     for i in 0..colors.len() {
@@ -457,7 +509,7 @@ impl ColorGamut {
 /// D65 white point (chromaticity is undefined at zero
 /// luminance; white is the least surprising answer).
 pub fn chromaticity(color: u32) -> (f32, f32) {
-    let (_, srgb) = channels(color);
+    let (_, srgb) = channels(canonical(color));
     let (r, g, b) = (
         srgb_to_linear(srgb[0]),
         srgb_to_linear(srgb[1]),
@@ -493,6 +545,11 @@ fn point_in_triangle(p: (f32, f32), tri: [(f32, f32); 3]) -> bool {
 /// checking e.g. whether a palette survives a P3->sRGB
 /// round trip, or classifying wide-gamut picks.)
 pub fn in_gamut(color: u32, gamut: ColorGamut) -> bool {
+    // A transparent colour has no chromaticity to be inside
+    // a gamut; stored RGB must not answer for it (proof18).
+    if color >> 24 == 0 {
+        return false;
+    }
     point_in_triangle(chromaticity(color), gamut.primaries())
 }
 
@@ -524,23 +581,16 @@ pub fn gamut_map_lab(lab: Lab) -> (u32, bool) {
     fn fits(rgb: [f32; 3]) -> bool {
         rgb.iter().all(|&v| (-0.001..=1.001).contains(&v))
     }
-    let l = if lab.l.is_nan() {
-        50.0
-    } else {
-        lab.l.clamp(0.0, 100.0)
-    };
-    let (a, b) = (
-        if lab.a.is_nan() {
-            0.0
-        } else {
-            lab.a.clamp(-200.0, 200.0)
-        },
-        if lab.b.is_nan() {
-            0.0
-        } else {
-            lab.b.clamp(-200.0, 200.0)
-        },
-    );
+    // Invalid Lab is refused as transparent black with the
+    // mapped flag set, not clamped/defaulted into a
+    // fabricated colour reported as in-gamut (proof18).
+    if !(0.0..=100.0).contains(&lab.l)
+        || !(-200.0..=200.0).contains(&lab.a)
+        || !(-200.0..=200.0).contains(&lab.b)
+    {
+        return (0, true);
+    }
+    let (l, a, b) = (lab.l, lab.a, lab.b);
     let direct = lab_to_linear(Lab { l, a, b });
     if fits(direct) {
         return (

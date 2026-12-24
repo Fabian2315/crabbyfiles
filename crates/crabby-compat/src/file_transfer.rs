@@ -1530,9 +1530,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn receiver_poison_refuses_write_finish_and_suspend() {
-        // Poison via /dev/full: writes fail (ENOSPC) and the
+        // Poison via a failing handle: writes fail and the
         // rollback truncate fails too, so the receiver is
         // poisoned; write/finish refuse and finish cleans up.
+        // /dev/full (ENOSPC) where it exists; macOS has no
+        // /dev/full, so there a read-only handle fails both
+        // the write and the truncate the same way.
         let data = b"hello transfer".to_vec();
         let inbox = temp_dir("poison-finish");
         let mut rx = FileReceiver::begin(
@@ -1545,15 +1548,14 @@ mod tests {
         )
         .unwrap();
         rx.write_chunk(0, &data[..5]).unwrap();
-        let _real = rx
-            .file
-            .replace(
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open("/dev/full")
-                    .unwrap(),
-            )
+        #[cfg(not(target_os = "macos"))]
+        let failing = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
             .unwrap();
+        #[cfg(target_os = "macos")]
+        let failing = std::fs::File::open(&rx.temp_path).unwrap();
+        let _real = rx.file.replace(failing).unwrap();
         let err = rx.write_chunk(5, &data[5..]).unwrap_err();
         assert!(err.contains("poisoned"), "{err}");
         assert!(rx.poisoned);

@@ -105,9 +105,15 @@ impl TokenBucket {
         granted
     }
 
-    /// Milliseconds until `bytes` will be available (0 if now).
+    /// Milliseconds until `bytes` will be available (0 if
+    /// now, `u64::MAX` when `bytes` exceeds the burst cap
+    /// and can never accumulate — a finite promise there
+    /// would send the caller to sleep and retry forever).
     pub fn wait_ms(&mut self, bytes: u64, now_ms: u64) -> u64 {
         self.refill(now_ms);
+        if bytes > self.burst_bytes {
+            return u64::MAX;
+        }
         let cost = bytes.saturating_mul(1000);
         if self.milli_tokens >= cost {
             return 0;
@@ -388,6 +394,10 @@ pub fn plan_frames(events: &[OutputEvent], config: PacingConfig) -> PacingPlan {
 
     for event in events.iter().take(MAX_EVENTS) {
         now = now.max(event.at_ms);
+        if event.bytes > MAX_EVENT_BYTES {
+            // A clamped byte total is not exact.
+            plan.truncated = true;
+        }
         let bytes = event.bytes.min(MAX_EVENT_BYTES);
         plan.total_events += 1;
         plan.total_bytes = plan.total_bytes.saturating_add(bytes);
@@ -558,7 +568,26 @@ impl Backpressure {
     /// Decide from the current queued (read but unrendered)
     /// byte depth. Hysteresis: pause at high-water, resume
     /// only at low-water, so the reader does not flap.
+    /// Re-impose constructor invariants: fields are public,
+    /// so a forged value must not turn the chunk size into
+    /// an unbounded read (proof 12).
+    fn sanitise(&mut self) {
+        self.high_water_bytes = self.high_water_bytes.clamp(16 * 1024, MAX_EVENT_BYTES);
+        self.low_water_bytes = self
+            .low_water_bytes
+            .min(self.high_water_bytes / 2)
+            .max(1024);
+        self.min_chunk_bytes = self.min_chunk_bytes.clamp(1024, 1024 * 1024);
+        self.max_chunk_bytes = self
+            .max_chunk_bytes
+            .clamp(self.min_chunk_bytes, 1024 * 1024);
+        self.chunk_bytes = self
+            .chunk_bytes
+            .clamp(self.min_chunk_bytes, self.max_chunk_bytes);
+    }
+
     pub fn on_queue_depth(&mut self, queued_bytes: usize) -> ReaderAction {
+        self.sanitise();
         if !self.paused && queued_bytes >= self.high_water_bytes {
             self.paused = true;
             self.congestion_events += 1;
@@ -578,6 +607,7 @@ impl Backpressure {
     /// A read+drain cycle completed without congestion: AIMD
     /// additive increase (one min-chunk per clean cycle).
     pub fn on_clean_drain(&mut self) {
+        self.sanitise();
         if !self.paused {
             self.chunk_bytes = self
                 .chunk_bytes

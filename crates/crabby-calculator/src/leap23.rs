@@ -1276,6 +1276,12 @@ pub fn heat_fin_efficiency(
         return Some(1.0);
     }
     match ml.to_f64() {
+        // mL > 0 mathematically (all inputs positive), so
+        // an f64 0 is underflow below the smallest
+        // subnormal, where tanh(mL) / (mL) is 1 to f64
+        // precision — not the 1 / (mL) huge-mL route, which
+        // refused.
+        Some(0.0) => Some(1.0),
         Some(v) if pos(v) && v <= 20.0 => ok(v.tanh() / v),
         _ => ScaledFloat::from_f64(1.0).div(ml).to_f64(),
     }

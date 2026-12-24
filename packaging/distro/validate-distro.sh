@@ -992,6 +992,8 @@ printf 'victim\n' > "$BRAND_TMP/victim/hostname"
 ln -s "$BRAND_TMP/victim/os-release" "$BRAND_TMP/root/etc/os-release"
 ln -s "$BRAND_TMP/victim/issue.net" "$BRAND_TMP/root/etc/issue.net"
 ln -s "$BRAND_TMP/victim/hostname" "$BRAND_TMP/root/etc/hostname"
+printf 'victim\n' > "$BRAND_TMP/victim/motd"
+ln "$BRAND_TMP/victim/motd" "$BRAND_TMP/root/etc/motd"
 mkdir -p "$BRAND_TMP/root/etc/skel/.config/openbox" "$BRAND_TMP/root/usr/local/bin"
 for f in etc/skel/.config/openbox/autostart usr/local/bin/crabby-first-boot \
     usr/local/bin/crabby-boot-smoke usr/local/bin/crabby-persistence-setup \
@@ -1009,6 +1011,8 @@ CRABBY_BRANDING_ROOT="$BRAND_TMP/root" \
   || err "branding hook wrote through symlinked issue.net"
 [ "$(cat "$BRAND_TMP/victim/hostname")" = "victim" ] \
   || err "branding hook wrote through symlinked hostname"
+[ "$(cat "$BRAND_TMP/victim/motd")" = "victim" ] \
+  || err "branding hook truncated hardlinked motd"
 [ ! -L "$BRAND_TMP/root/etc/os-release" ] \
   && grep -q '^ID=crabby$' "$BRAND_TMP/root/etc/os-release" \
   || err "branding hook did not replace os-release link with crabby file"
@@ -1039,8 +1043,17 @@ rc=0; CRABBY_BRANDING_ROOT="$BRAND_TMP/root2" \
 [ "$rc" != "0" ] || err "branding hook accepted symlinked lightdm conf.d"
 [ ! -e "$BRAND_TMP/victim/conf.d/10-crabby-autologin.conf" ] \
   || err "branding hook wrote autologin through symlinked conf.d"
+# Symlinked etc/ component: writes must not leave the fixture.
+mkdir -p "$BRAND_TMP/root4" "$BRAND_TMP/victim/etc"
+ln -s "$BRAND_TMP/victim/etc" "$BRAND_TMP/root4/etc"
+rc=0; CRABBY_BRANDING_ROOT="$BRAND_TMP/root4" \
+  sh "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+  >/dev/null 2>&1 || rc=$?
+[ "$rc" != "0" ] || err "branding hook accepted symlinked etc component"
+[ ! -e "$BRAND_TMP/victim/etc/os-release" ] \
+  || err "branding hook wrote through symlinked etc component"
 rm -rf "$BRAND_TMP"
-echo "branding hook: symlinked destinations replaced, conf.d link refused, live scripts required executable"
+echo "branding hook: symlinked destinations replaced, conf.d/etc links refused, hardlinks intact, live scripts required executable"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1
@@ -1687,6 +1700,24 @@ sed 's/^username=.*/username=root/' "$DISTRO/fixtures/install/plan.conf" \
 for bad_plan in no-home-rest root-user; do
   if python3 "$DISTRO/check-install-plan.py" "$PLAN_TMP/$bad_plan.conf" >/dev/null 2>&1; then
     err "install plan checker accepted $bad_plan plan"
+  fi
+done
+# Canonical key=value only: the harness reads plans back with
+# sed 's/^key=//p', so spellings a lenient checker stripped
+# into validity (leading/trailing space, spaces around '=',
+# CRLF) read back empty/different there — checker-OK,
+# harness-broken. They must refuse here.
+sed 's/^disk_size_gib=/ disk_size_gib=/' "$DISTRO/fixtures/install/plan.conf" \
+  > "$PLAN_TMP/leading-space.conf"
+sed 's/^disk_size_gib=/disk_size_gib =/' "$DISTRO/fixtures/install/plan.conf" \
+  > "$PLAN_TMP/space-eq.conf"
+sed 's/^disk_size_gib=16$/disk_size_gib=16 /' "$DISTRO/fixtures/install/plan.conf" \
+  > "$PLAN_TMP/trailing-space.conf"
+awk '{ printf "%s\r\n", $0 }' \
+  "$DISTRO/fixtures/install/plan.conf" > "$PLAN_TMP/crlf.conf"
+for bad_plan in leading-space space-eq trailing-space crlf; do
+  if python3 "$DISTRO/check-install-plan.py" "$PLAN_TMP/$bad_plan.conf" >/dev/null 2>&1; then
+    err "install plan checker accepted non-canonical $bad_plan plan"
   fi
 done
 ln -s "$DISTRO/fixtures/install/plan.conf" "$PLAN_TMP/link.conf"

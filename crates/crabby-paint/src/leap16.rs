@@ -118,12 +118,35 @@ fn canvas_ok(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_LEAP16_PIXELS
 }
 
+/// Sigma must already be in range (proof18): silently
+/// clamping/defaulting it ran a different derivative than
+/// requested.
+fn sigma_ok(sigma: f32) -> bool {
+    (0.3..=MAX_CANNY_SIGMA).contains(&sigma)
+}
+
+fn kernel_taps(sigma: f32) -> usize {
+    2 * ((3.0 * sigma).ceil() as usize).clamp(1, 48) + 1
+}
+
+/// Gradient components are luma-per-pixel from a normalised
+/// derivative kernel: finite and within [-2, 2] by
+/// construction. Forged entries outside that are not
+/// evidence (proof18).
+fn gradient_ok(v: f32) -> bool {
+    v.is_finite() && v.abs() <= 2.0
+}
+
 fn dims(canvas: &Canvas) -> (usize, usize) {
     (canvas.width as usize, canvas.height as usize)
 }
 
-/// Rec.601 luma in `0.0..=1.0`, alpha ignored.
+/// Rec.601 luma in `0.0..=1.0`; fully transparent pixels
+/// are canonical transparent black via `rgb` (proof 5).
 fn luma(px: u32) -> f32 {
+    if px >> 24 == 0 {
+        return 0.0;
+    }
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
@@ -135,6 +158,12 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -143,6 +172,9 @@ fn rgb(px: u32) -> [f32; 3] {
 }
 
 fn argb(alpha: u32, r: f32, g: f32, b: f32) -> u32 {
+    if alpha & 0xff == 0 {
+        return 0;
+    }
     let c = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -204,26 +236,46 @@ pub struct GradientField {
 impl GradientField {
     /// Gradient magnitude at `(x, y)`, 0 outside.
     pub fn magnitude_at(&self, x: usize, y: usize) -> f32 {
+        // Forged pub-field geometry must not panic.
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let i = y * self.width + x;
-        let (a, b) = (self.gx[i], self.gy[i]);
-        (a * a + b * b).sqrt()
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return 0.0;
+        };
+        match (self.gx.get(i), self.gy.get(i)) {
+            (Some(&a), Some(&b)) if gradient_ok(a) && gradient_ok(b) => a.hypot(b),
+            _ => 0.0,
+        }
     }
     /// Gradient direction in radians, `(-π, π]`, 0 outside.
     pub fn direction_at(&self, x: usize, y: usize) -> f32 {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let i = y * self.width + x;
-        self.gy[i].atan2(self.gx[i])
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return 0.0;
+        };
+        match (self.gx.get(i), self.gy.get(i)) {
+            (Some(&a), Some(&b)) if gradient_ok(a) && gradient_ok(b) => b.atan2(a),
+            _ => 0.0,
+        }
     }
     pub fn magnitudes(&self) -> Vec<f32> {
+        // A forged/truncated field has no whole-field
+        // magnitudes; zipping to the shorter vector reported
+        // a prefix as the field (proof18).
+        match self.width.checked_mul(self.height) {
+            Some(n) if n <= MAX_LEAP16_PIXELS && self.gx.len() == n && self.gy.len() == n => {}
+            _ => return Vec::new(),
+        }
+        if self.gx.iter().chain(&self.gy).any(|&v| !gradient_ok(v)) {
+            return Vec::new();
+        }
         self.gx
             .iter()
             .zip(&self.gy)
-            .map(|(a, b)| (a * a + b * b).sqrt())
+            .map(|(a, b)| a.hypot(*b))
             .collect()
     }
 }
@@ -231,7 +283,7 @@ impl GradientField {
 /// 1-D Gaussian kernel (normalised) and its derivative kernel,
 /// radius `ceil(3σ)` capped so work stays bounded.
 fn gaussian_kernels(sigma: f32) -> (Vec<f32>, Vec<f32>) {
-    let sigma = sane(sigma, 0.3, MAX_CANNY_SIGMA, 1.0);
+    debug_assert!(sigma_ok(sigma));
     let radius = ((3.0 * sigma).ceil() as i32).clamp(1, 48);
     let mut smooth = Vec::with_capacity((2 * radius + 1) as usize);
     let mut deriv = Vec::with_capacity((2 * radius + 1) as usize);
@@ -289,7 +341,14 @@ fn convolve_axis(field: &[f32], w: usize, h: usize, kernel: &[f32], horizontal: 
 /// Gaussian-derivative gradient of the canvas luma at `sigma`.
 /// `None` for an inconsistent/oversized canvas.
 pub fn gradient_field(canvas: &Canvas, sigma: f32) -> Option<GradientField> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !sigma_ok(sigma) {
+        return None;
+    }
+    // Charge pixels x taps across the four separable
+    // passes (proof18): a max-size canvas at sigma 16 was
+    // ~6.5e9 tap operations under a pixel-only cap.
+    let work = canvas.pixels.len().checked_mul(4 * kernel_taps(sigma));
+    if work.map_or(true, |w| w > 268_435_456) {
         return None;
     }
     let (w, h) = dims(canvas);
@@ -326,10 +385,12 @@ pub struct CannyResult {
 
 impl CannyResult {
     pub fn edge_fraction(&self) -> f32 {
-        if self.edges.is_empty() {
+        // Count the map itself: a forged edge_count past the
+        // map length reported fractions above 1 (proof18).
+        if self.edges.is_empty() || self.width.checked_mul(self.height) != Some(self.edges.len()) {
             0.0
         } else {
-            self.edge_count as f32 / self.edges.len() as f32
+            self.edges.iter().filter(|&&e| e).count() as f32 / self.edges.len() as f32
         }
     }
     /// White-on-black rendering of the edge map.
@@ -401,11 +462,22 @@ pub fn hysteresis(
     high: f32,
 ) -> Vec<bool> {
     let n = width.saturating_mul(height);
-    if width == 0 || height == 0 || suppressed.len() != n || n > MAX_LEAP16_PIXELS {
-        return vec![false; suppressed.len().min(MAX_LEAP16_PIXELS)];
+    // Refuse whole (empty) on mismatched geometry, invalid
+    // thresholds or forged magnitudes instead of reporting
+    // an all-clear map or clamping the thresholds into a
+    // different test (proof18).
+    if width == 0
+        || height == 0
+        || suppressed.len() != n
+        || n > MAX_LEAP16_PIXELS
+        || !(0.0..=4.0).contains(&high)
+        || !(0.0..=high).contains(&low)
+        || suppressed
+            .iter()
+            .any(|&m| !m.is_finite() || !(0.0..=4.0).contains(&m))
+    {
+        return Vec::new();
     }
-    let high = sane(high, 0.0, 4.0, 0.2);
-    let low = sane(low, 0.0, high, high * 0.4);
     let mut edges = vec![false; n];
     let mut stack: Vec<usize> = Vec::new();
     for (i, &m) in suppressed.iter().enumerate() {
@@ -470,13 +542,19 @@ fn longest_chain(edges: &[bool], width: usize, height: usize) -> usize {
 
 /// Full Canny pipeline. `low`/`high` are gradient-magnitude
 /// thresholds in luma-per-pixel units (a hard black/white step
-/// at σ=1 peaks near 0.4). Non-finite values fall back to
-/// 0.05/0.15.
+/// at σ=1 peaks near 0.4). Out-of-range sigma/thresholds are
+/// refused, not defaulted (proof18).
 pub fn canny_detect(canvas: &Canvas, sigma: f32, low: f32, high: f32) -> Option<CannyResult> {
+    if !(0.0..=4.0).contains(&high) || !(0.0..=high).contains(&low) {
+        return None;
+    }
     let grad = gradient_field(canvas, sigma)?;
     let (w, h) = (grad.width, grad.height);
     let suppressed = non_max_suppress(&grad);
     let edges = hysteresis(&suppressed, w, h, low, high);
+    if edges.len() != suppressed.len() {
+        return None;
+    }
     let edge_count = edges.iter().filter(|&&e| e).count();
     let chain = longest_chain(&edges, w, h);
     Some(CannyResult {
@@ -539,8 +617,13 @@ impl StructureTensor {
         if x >= self.width || y >= self.height {
             return (0.0, 0.0);
         }
-        let i = y * self.width + x;
-        eigen(self.jxx[i], self.jxy[i], self.jyy[i])
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return (0.0, 0.0);
+        };
+        match (self.jxx.get(i), self.jxy.get(i), self.jyy.get(i)) {
+            (Some(&a), Some(&b), Some(&c)) => eigen(a, b, c),
+            _ => (0.0, 0.0),
+        }
     }
     /// Coherence `(λ1-λ2)/(λ1+λ2)` in `0..=1`: 1 = perfectly
     /// oriented structure, 0 = flat or isotropic.
@@ -559,8 +642,13 @@ impl StructureTensor {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let i = y * self.width + x;
-        0.5 * (2.0 * self.jxy[i]).atan2(self.jxx[i] - self.jyy[i])
+        let Some(i) = y.checked_mul(self.width).and_then(|r| r.checked_add(x)) else {
+            return 0.0;
+        };
+        match (self.jxx.get(i), self.jxy.get(i), self.jyy.get(i)) {
+            (Some(&a), Some(&b), Some(&c)) if tensor_ok(a, b, c) => 0.5 * (2.0 * b).atan2(a - c),
+            _ => 0.0,
+        }
     }
     /// Shi–Tomasi cornerness: the smaller eigenvalue. Large
     /// only where gradients point in two directions (a corner).
@@ -568,7 +656,14 @@ impl StructureTensor {
         self.eigenvalues_at(x, y).1
     }
     pub fn coherence_field(&self) -> Vec<f32> {
-        (0..self.width * self.height)
+        let n = self
+            .width
+            .checked_mul(self.height)
+            .unwrap_or(0)
+            .min(self.jxx.len())
+            .min(self.jxy.len())
+            .min(self.jyy.len());
+        (0..n)
             .map(|i| {
                 let (l1, l2) = eigen(self.jxx[i], self.jxy[i], self.jyy[i]);
                 let d = l1 + l2;
@@ -582,17 +677,51 @@ impl StructureTensor {
     }
 }
 
+/// A structure tensor is positive semidefinite by
+/// construction (smoothed outer products): finite,
+/// non-negative diagonal, det >= 0. Forged entries that
+/// violate this read as flat (0, 0) instead of having
+/// their negative eigenvalue clamped into fabricated
+/// coherence (proof round 15). Computed in f64 so
+/// extreme finite entries stay finite.
+fn tensor_ok(jxx: f32, jxy: f32, jyy: f32) -> bool {
+    jxx.is_finite()
+        && jxy.is_finite()
+        && jyy.is_finite()
+        && jxx >= 0.0
+        && jyy >= 0.0
+        && (jxx as f64) * (jyy as f64) >= (jxy as f64) * (jxy as f64)
+}
+
 fn eigen(jxx: f32, jxy: f32, jyy: f32) -> (f32, f32) {
+    if !tensor_ok(jxx, jxy, jyy) {
+        return (0.0, 0.0);
+    }
+    let (jxx, jxy, jyy) = (jxx as f64, jxy as f64, jyy as f64);
     let trace = jxx + jyy;
     let diff = jxx - jyy;
-    let disc = (diff * diff + 4.0 * jxy * jxy).max(0.0).sqrt();
+    let disc = (diff * diff + 4.0 * jxy * jxy).sqrt();
     (
-        ((trace + disc) * 0.5).max(0.0),
-        ((trace - disc) * 0.5).max(0.0),
+        (((trace + disc) * 0.5).max(0.0)) as f32,
+        (((trace - disc) * 0.5).max(0.0)) as f32,
     )
 }
 
 pub fn structure_tensor(canvas: &Canvas, sigma: f32, rho: f32) -> Option<StructureTensor> {
+    // Charge pixels x kernel taps across the gradient and
+    // tensor-smoothing convolutions (~10 separable passes):
+    // 640x640 at sigma=rho=16 was ~400M tap operations
+    // under a pixel-only cap (proof round 13).
+    if !canvas_ok(canvas) || !sigma_ok(sigma) || !sigma_ok(rho) {
+        return None;
+    }
+    let work = canvas
+        .pixels
+        .len()
+        .checked_mul(4 * kernel_taps(sigma) + 6 * kernel_taps(rho));
+    if work.map_or(true, |w| w > 268_435_456) {
+        return None;
+    }
     let grad = gradient_field(canvas, sigma)?;
     let (w, h) = (grad.width, grad.height);
     let (smooth, _) = gaussian_kernels(rho);
@@ -688,7 +817,10 @@ impl DistanceField {
         if x >= self.width || y >= self.height {
             return f32::INFINITY;
         }
-        self.distances[y * self.width + x]
+        y.checked_mul(self.width)
+            .and_then(|r| r.checked_add(x))
+            .and_then(|i| self.distances.get(i).copied())
+            .unwrap_or(f32::INFINITY)
     }
     pub fn max_finite(&self) -> f32 {
         self.distances
@@ -1111,9 +1243,25 @@ pub fn distance_outline(canvas: &Canvas, level: f32, width_px: f32, color: u32) 
     for (i, px) in out.pixels.iter_mut().enumerate() {
         let d = field.distances[i];
         if d.is_finite() && d > 0.0 && d <= width_px {
+            // Composite the outline colour over the pixel
+            // premultiplied, preserving the pixel's alpha:
+            // forcing opaque turned transparent pixels
+            // into opaque black even at t = 0.
             let t = (1.0 - d / (width_px + 1.0)) * ca;
+            let a = ((*px >> 24) & 0xff) as f32 / 255.0;
             let [r, g, b] = rgb(*px);
-            *px = argb(0xff, r + (cr - r) * t, g + (cg - g) * t, b + (cb - b) * t);
+            let out_a = t + a * (1.0 - t);
+            if out_a <= 0.0 {
+                *px = 0;
+            } else {
+                let mix = |dst: f32, src: f32| (src * t + dst * a * (1.0 - t)) / out_a;
+                *px = argb(
+                    (out_a * 255.0).round() as u32,
+                    mix(r, cr),
+                    mix(g, cg),
+                    mix(b, cb),
+                );
+            }
         }
     }
     Some(out)
@@ -1136,22 +1284,38 @@ pub fn distance_report(canvas: &Canvas, level: f32) -> Option<DistanceReport> {
     let (w, h) = dims(canvas);
     let field = exact_distance_transform(&mask, w, h, DistanceSide::ForegroundToBackground)?;
     let fg = mask.iter().filter(|&&m| m).count();
+    // Inside distances are defined over foreground pixels
+    // only: averaging in background zeros diluted the
+    // mean, and an all-foreground canvas (no background
+    // to measure to) reported max/mean 0 at fraction 1
+    // instead of refusing (proof round 15).
+    if fg > 0 && fg == mask.len() {
+        return None;
+    }
     let mut deepest = None;
     let mut best = 0.0f32;
+    let mut sum = 0.0f64;
     for y in 0..h {
         for x in 0..w {
             let d = field.distances[y * w + x];
-            if mask[y * w + x] && d.is_finite() && d > best {
-                best = d;
-                deepest = Some((x, y));
+            if mask[y * w + x] && d.is_finite() {
+                sum += d as f64;
+                if d > best {
+                    best = d;
+                    deepest = Some((x, y));
+                }
             }
         }
     }
     let medial = medial_axis(&mask, w, h).map(|v| v.len()).unwrap_or(0);
     Some(DistanceReport {
         foreground_fraction: fg as f32 / mask.len().max(1) as f32,
-        max_inside_distance: field.max_finite(),
-        mean_inside_distance: field.mean_finite(),
+        max_inside_distance: best,
+        mean_inside_distance: if fg > 0 {
+            (sum / fg as f64) as f32
+        } else {
+            0.0
+        },
         deepest,
         medial_points: medial,
     })
@@ -1356,9 +1520,18 @@ pub fn mean_shift_segment(canvas: &Canvas, spec: MeanShiftSpec) -> Option<MeanSh
         }
     }
     // Merge modes: greedy union against region representatives.
+    // The merge scan is pixels x reps and reps can reach
+    // the pixel count (checkerboard, zero merge radii):
+    // charge it against the same work budget and refuse
+    // rather than running ~1e10 hypot/sqrt pairs.
     let mut labels = vec![0u32; w * h];
     let mut reps: Vec<[f32; 5]> = Vec::new();
+    let mut merge_work: u64 = 0;
     for (i, mode) in modes.iter().enumerate() {
+        merge_work = merge_work.saturating_add(reps.len() as u64);
+        if merge_work > 536_870_912 {
+            return None;
+        }
         let mut assigned = None;
         for (r, rep) in reps.iter().enumerate() {
             let ds = (mode[0] - rep[0]).hypot(mode[1] - rep[1]);
@@ -1554,8 +1727,34 @@ pub struct Glcm {
 
 impl Glcm {
     pub fn features(&self) -> GlcmFeatures {
-        let levels = self.levels;
-        let p = |i: usize, j: usize| self.matrix[i * levels + j];
+        // Forged levels/matrix geometry: missing entries
+        // read as 0 instead of panicking; absurd levels
+        // (quadratic loops) read as an empty matrix.
+        // Probability invariants: entries finite and
+        // non-negative, total mass ~1, symmetric, pairs
+        // present. A forged matrix summing to 2 reported
+        // energy 2 / max_probability 2 (proof round 13);
+        // infallible signature, so forged reads as zero.
+        let honest = self.levels >= 1
+            && self.levels <= 4096
+            && self.levels.checked_mul(self.levels) == Some(self.matrix.len())
+            && self.pairs > 0
+            && self.matrix.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && (self.matrix.iter().sum::<f64>() - 1.0).abs() <= 1e-6
+            && (0..self.levels).all(|i| {
+                (0..self.levels).all(|j| {
+                    (self.matrix[i * self.levels + j] - self.matrix[j * self.levels + i]).abs()
+                        <= 1e-9
+                })
+            });
+        let levels = if honest { self.levels } else { 0 };
+        let p = |i: usize, j: usize| {
+            self.matrix
+                .get(i * self.levels + j)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0)
+        };
         let (mut contrast, mut dissimilarity, mut homogeneity, mut asm) = (0.0, 0.0, 0.0, 0.0);
         let (mut entropy, mut max_prob, mut idm) = (0.0, 0.0f64, 0.0);
         let (mut mu_i, mut mu_j) = (0.0, 0.0);
@@ -1846,6 +2045,22 @@ pub fn lbp_descriptor(canvas: &Canvas) -> Option<LbpDescriptor> {
 
 /// Chi-square distance between two LBP uniform histograms.
 pub fn lbp_distance(a: &LbpDescriptor, b: &LbpDescriptor) -> f64 {
+    // Forged negative/non-finite histograms are not a
+    // distance-0 match; report infinite distance.
+    if a.uniform_histogram
+        .iter()
+        .chain(&b.uniform_histogram)
+        .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return f64::INFINITY;
+    }
+    // Zero-mass histograms are no evidence, not a
+    // perfect match (proof round 11).
+    if a.uniform_histogram.iter().sum::<f64>() <= 0.0
+        || b.uniform_histogram.iter().sum::<f64>() <= 0.0
+    {
+        return f64::INFINITY;
+    }
     a.uniform_histogram
         .iter()
         .zip(&b.uniform_histogram)
@@ -1906,14 +2121,15 @@ impl Default for SnakeSpec {
 }
 
 impl SnakeSpec {
-    fn sanitised(self) -> Self {
-        SnakeSpec {
-            alpha: sane(self.alpha, 0.0, 100.0, 0.5),
-            beta: sane(self.beta, 0.0, 100.0, 0.5),
-            gamma: sane(self.gamma, 0.0, 100.0, 1.0),
-            iterations: self.iterations.clamp(1, MAX_CONTOUR_ITERATIONS),
-            search_radius: self.search_radius.clamp(1, 8),
-        }
+    /// Spec fields must already be in range (proof18):
+    /// silently clamping/defaulting them fitted a different
+    /// contour than requested.
+    fn valid(self) -> bool {
+        (0.0..=100.0).contains(&self.alpha)
+            && (0.0..=100.0).contains(&self.beta)
+            && (0.0..=100.0).contains(&self.gamma)
+            && (1..=MAX_CONTOUR_ITERATIONS).contains(&self.iterations)
+            && (1..=8).contains(&self.search_radius)
     }
 }
 
@@ -1939,10 +2155,15 @@ impl SnakeResult {
 
 /// Initialise a circular snake of `count` points.
 pub fn snake_circle(centre: (f32, f32), radius: f32, count: usize) -> Option<Vec<(f32, f32)>> {
-    if !centre.0.is_finite() || !centre.1.is_finite() || !(3..=MAX_SNAKE_POINTS).contains(&count) {
+    if !centre.0.is_finite()
+        || !centre.1.is_finite()
+        || centre.0.abs() > MAX_CURVE_COORD
+        || centre.1.abs() > MAX_CURVE_COORD
+        || !(3..=MAX_SNAKE_POINTS).contains(&count)
+        || !(1.0..=MAX_CURVE_COORD).contains(&radius)
+    {
         return None;
     }
-    let radius = sane(radius, 1.0, MAX_CURVE_COORD, 16.0);
     Some(
         (0..count)
             .map(|i| {
@@ -1999,11 +2220,31 @@ pub fn snake_fit(canvas: &Canvas, initial: &[(f32, f32)], spec: SnakeSpec) -> Op
     if !canvas_ok(canvas) || initial.len() < 3 || initial.len() > MAX_SNAKE_POINTS {
         return None;
     }
-    if initial.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+    if initial.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (w, h) = dims(canvas);
+    // Initial points outside the canvas are refused, not
+    // clamped into a different contour (proof18).
+    if w == 0
+        || h == 0
+        || initial
+            .iter()
+            .any(|p| p.0 < 0.0 || p.1 < 0.0 || p.0 > (w - 1) as f32 || p.1 > (h - 1) as f32)
+    {
+        return None;
+    }
+    // Charge points x iterations x search window as one
+    // product (proof18): every factor in cap was ~2.4e9
+    // local-energy evaluations.
+    let window = (2 * spec.search_radius as usize + 1).pow(2);
+    let work = initial
+        .len()
+        .checked_mul(spec.iterations as usize)
+        .and_then(|v| v.checked_mul(window));
+    if work.map_or(true, |v| v > 268_435_456) {
+        return None;
+    }
     // External potential: negative (capped) distance to the
     // nearest Canny edge, so the capture range is the whole
     // canvas instead of the gradient's few pixels — a snake
@@ -2128,14 +2369,18 @@ impl Default for ChanVeseSpec {
 }
 
 impl ChanVeseSpec {
-    fn sanitised(self) -> Self {
-        ChanVeseSpec {
-            mu: sane(self.mu, 0.0, 10.0, 0.2),
-            lambda_in: sane(self.lambda_in, 0.0, 100.0, 1.0),
-            lambda_out: sane(self.lambda_out, 0.0, 100.0, 1.0),
-            iterations: self.iterations.clamp(1, MAX_CONTOUR_ITERATIONS),
-            dt: sane(self.dt, 0.01, 1.0, 0.5),
-        }
+    /// Spec fields must already be in range (proof round
+    /// 15): silently clamping/defaulting them ran a
+    /// different segmentation than requested, and zero
+    /// fidelity weights on both sides leave the initial
+    /// circle as a fabricated result.
+    fn valid(self) -> bool {
+        (0.0..=10.0).contains(&self.mu)
+            && (0.0..=100.0).contains(&self.lambda_in)
+            && (0.0..=100.0).contains(&self.lambda_out)
+            && self.lambda_in + self.lambda_out > 0.0
+            && (1..=MAX_CONTOUR_ITERATIONS).contains(&self.iterations)
+            && (0.01..=1.0).contains(&self.dt)
     }
 }
 
@@ -2171,15 +2416,30 @@ impl ChanVeseResult {
 /// signed distance (via the exact EDT) so it stays well-behaved
 /// for hundreds of iterations. Work-capped at 1024×1024.
 pub fn chan_vese_segment(canvas: &Canvas, spec: ChanVeseSpec) -> Option<ChanVeseResult> {
-    if !canvas_ok(canvas) || canvas.pixels.len() > 1024 * 1024 {
+    if !canvas_ok(canvas) || canvas.pixels.len() > 1024 * 1024 || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
+    // Charge pixels x iterations (plus periodic EDT
+    // renormalisation) as one product.
+    if canvas
+        .pixels
+        .len()
+        .checked_mul(spec.iterations as usize)
+        .is_none_or(|work| work > 268_435_456)
+    {
+        return None;
+    }
     let (w, h) = dims(canvas);
     if w < 4 || h < 4 {
         return None;
     }
     let field = luma_field(canvas);
+    // A flat field has no two-phase evidence; the
+    // initial circle would be reported as a
+    // segmentation fabricated from nothing.
+    if field.iter().all(|&v| v == field[0]) {
+        return None;
+    }
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
     let radius = (w.min(h) as f32) / 4.0;
     let mut phi: Vec<f32> = (0..h)
@@ -2307,10 +2567,12 @@ fn sanitise_points(points: &[(f32, f32)]) -> Option<Vec<(f64, f64)>> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        out.push((
-            x.clamp(-MAX_CURVE_COORD, MAX_CURVE_COORD) as f64,
-            y.clamp(-MAX_CURVE_COORD, MAX_CURVE_COORD) as f64,
-        ));
+        // Past-cap coordinates are refused, not clamped
+        // into a different curve (proof18).
+        if x.abs() > MAX_CURVE_COORD || y.abs() > MAX_CURVE_COORD {
+            return None;
+        }
+        out.push((x as f64, y as f64));
     }
     Some(out)
 }
@@ -2320,20 +2582,43 @@ pub fn signed_polygon_area(points: &[(f32, f32)]) -> f32 {
     if points.len() < 3 || points.len() > MAX_POLYLINE_POINTS {
         return 0.0;
     }
+    // A non-finite or past-cap vertex voids the whole
+    // polygon; skipping it reported the area of a different
+    // shape, and huge coordinates overflowed to infinity
+    // (proof18).
+    if points.iter().any(|p| {
+        !p.0.is_finite()
+            || !p.1.is_finite()
+            || p.0.abs() > MAX_CURVE_COORD
+            || p.1.abs() > MAX_CURVE_COORD
+    }) {
+        return 0.0;
+    }
     let mut sum = 0.0f64;
     for i in 0..points.len() {
         let a = points[i];
         let b = points[(i + 1) % points.len()];
-        if a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite() {
-            sum += a.0 as f64 * b.1 as f64 - b.0 as f64 * a.1 as f64;
-        }
+        sum += a.0 as f64 * b.1 as f64 - b.0 as f64 * a.1 as f64;
     }
-    (sum * 0.5) as f32
+    let area = sum * 0.5;
+    if area.is_finite() && area.abs() <= f32::MAX as f64 {
+        area as f32
+    } else {
+        0.0
+    }
 }
 
 /// Polyline length; `closed` adds the wrap segment.
 pub fn polyline_length(points: &[(f32, f32)], closed: bool) -> f32 {
     if points.len() < 2 || points.len() > MAX_POLYLINE_POINTS {
+        return 0.0;
+    }
+    if points.iter().any(|p| {
+        !p.0.is_finite()
+            || !p.1.is_finite()
+            || p.0.abs() > MAX_CURVE_COORD
+            || p.1.abs() > MAX_CURVE_COORD
+    }) {
         return 0.0;
     }
     let mut total = 0.0f64;
@@ -2345,11 +2630,13 @@ pub fn polyline_length(points: &[(f32, f32)], closed: bool) -> f32 {
     for i in 0..segments {
         let a = points[i];
         let b = points[(i + 1) % points.len()];
-        if a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite() {
-            total += (a.0 as f64 - b.0 as f64).hypot(a.1 as f64 - b.1 as f64);
-        }
+        total += (a.0 as f64 - b.0 as f64).hypot(a.1 as f64 - b.1 as f64);
     }
-    total as f32
+    if total.is_finite() && total <= f32::MAX as f64 {
+        total as f32
+    } else {
+        0.0
+    }
 }
 
 /// Discrete curvature at each interior point (circumcircle
@@ -2404,7 +2691,10 @@ pub fn rdp_simplify(points: &[(f32, f32)], epsilon: f32) -> Option<Vec<usize>> {
     if n <= 2 {
         return Some((0..n).collect());
     }
-    let eps = sane(epsilon, 0.0, MAX_CURVE_COORD, 1.0) as f64;
+    if !(0.0..=MAX_CURVE_COORD).contains(&epsilon) {
+        return None;
+    }
+    let eps = epsilon as f64;
     let mut keep = vec![false; n];
     keep[0] = true;
     keep[n - 1] = true;
@@ -2468,12 +2758,14 @@ pub fn rdp_simplify_closed(points: &[(f32, f32)], epsilon: f32) -> Option<Vec<us
 /// endpoints never removed). Often preserves shape better than
 /// RDP at aggressive reductions. Returns kept indices ascending.
 pub fn visvalingam_simplify(points: &[(f32, f32)], target: usize) -> Option<Vec<usize>> {
+    if target < 2 {
+        return None;
+    }
     let pts = sanitise_points(points)?;
     let n = pts.len();
     if n <= 2 || target >= n {
         return Some((0..n).collect());
     }
-    let target = target.max(2);
     // Doubly-linked list over indices.
     let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
     let mut next: Vec<Option<usize>> = (0..n)
@@ -2945,8 +3237,10 @@ fn bezier_newton(fit: &BezierFit, p: (f64, f64), u: f64) -> f64 {
 /// up to `amount` px deterministically. (Also the module's one
 /// sanctioned use of randomness — everything else is exact.)
 pub fn jitter_points(points: &[(f32, f32)], amount: f32, seed: u64) -> Option<Vec<(f32, f32)>> {
+    if !(0.0..=1.0e4).contains(&amount) {
+        return None;
+    }
     let pts = sanitise_points(points)?;
-    let amount = sane(amount, 0.0, 1.0e4, 0.0);
     let mut rng = Rng::new(seed);
     Some(
         pts.iter()
@@ -3468,9 +3762,9 @@ mod tests {
     #[test]
     fn hostile_inputs_do_not_panic() {
         let canvas = Canvas::new(8, 8, grey(0));
-        // Non-finite parameters sanitise.
-        assert!(canny_detect(&canvas, f32::NAN, f32::INFINITY, f32::NAN).is_some());
-        assert!(structure_tensor(&canvas, f32::INFINITY, f32::NAN).is_some());
+        // Non-finite parameters refuse (proof18).
+        assert!(canny_detect(&canvas, f32::NAN, f32::INFINITY, f32::NAN).is_none());
+        assert!(structure_tensor(&canvas, f32::INFINITY, f32::NAN).is_none());
         assert!(glcm_report(&canvas, 0, 0).is_some());
         assert!(mean_shift_segment(
             &canvas,
