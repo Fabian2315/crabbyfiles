@@ -70,6 +70,9 @@ fn canvas_ok(canvas: &Canvas) -> bool {
 }
 
 fn rgb_f(px: u32) -> [f32; 3] {
+    // Alpha-0 stored RGB is invisible: boundary, source,
+    // matte and background colours all canonicalise here.
+    let px = if px >> 24 == 0 { 0 } else { px };
     [
         ((px >> 16) & 0xff) as f32,
         ((px >> 8) & 0xff) as f32,
@@ -208,6 +211,11 @@ pub fn seamless_clone(
     {
         return None;
     }
+    // All-masked has no Dirichlet boundary: the solve is
+    // unanchored yet reported converged (proof16).
+    if mask.iter().all(|&m| m) {
+        return None;
+    }
     let (w, h) = (destination.width as usize, destination.height as usize);
     let boundary: Vec<[f32; 3]> = destination.pixels.iter().map(|p| rgb_f(*p)).collect();
     let src: Vec<[f32; 3]> = source.pixels.iter().map(|p| rgb_f(*p)).collect();
@@ -271,6 +279,9 @@ pub fn membrane_fill(
     max_iterations: usize,
 ) -> Option<PoissonReport> {
     if !canvas_ok(canvas) || mask.len() != canvas.pixels.len() {
+        return None;
+    }
+    if mask.iter().all(|&m| m) {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);

@@ -257,6 +257,7 @@ const fn sib_args(program: &'static str, args: &'static [&'static str]) -> Mappi
 const fn page(page: &'static str, anchor: &'static str) -> Mapping {
     Mapping::Settings { page, anchor }
 }
+#[allow(dead_code)]
 const fn gap(reason: &'static str) -> Mapping {
     Mapping::NotImplemented { reason }
 }
@@ -1841,14 +1842,21 @@ impl UserState {
                         st.view = v;
                     }
                 }
+                // Unknown ids are dropped at insert time, not
+                // after the caps fill: otherwise a run of unknown
+                // ids crowds out later known favourites/recents.
                 "favourite" => {
-                    if st.favourites.len() < MAX_FAVOURITES {
-                        st.favourites.insert(value.trim().to_string());
+                    let id = value.trim();
+                    if applet(id).is_some() && st.favourites.len() < MAX_FAVOURITES {
+                        st.favourites.insert(id.to_string());
                     }
                 }
                 "recent" => {
                     let id = value.trim().to_string();
-                    if !st.recent.contains(&id) && st.recent.len() < MAX_RECENT {
+                    if applet(&id).is_some()
+                        && !st.recent.contains(&id)
+                        && st.recent.len() < MAX_RECENT
+                    {
                         st.recent.push_back(id);
                     }
                 }
@@ -1917,11 +1925,14 @@ impl CredentialMeta {
         if hint.is_empty() {
             return "(no username hint)".to_string();
         }
+        // First *char*, never first byte: `&hint[..1]` panics
+        // on a multi-byte first character.
+        let first = hint.chars().next().unwrap_or('*');
         match hint.split_once('@') {
-            Some((local, domain)) if local.len() > 1 => {
-                format!("{}***@{}", &local[..1], domain)
+            Some((local, domain)) if local.chars().count() > 1 => {
+                format!("{first}***@{domain}")
             }
-            _ if hint.len() > 2 => format!("{}***", &hint[..1]),
+            _ if hint.chars().count() > 2 => format!("{first}***"),
             _ => "***".to_string(),
         }
     }
@@ -2826,5 +2837,61 @@ mod tests {
                 a.id
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn meta(hint: &str) -> CredentialMeta {
+        CredentialMeta {
+            id: "x".into(),
+            kind: CredentialKind::Generic,
+            target: "example.com".into(),
+            username_hint: hint.into(),
+            created_unix: 0,
+            modified_unix: 0,
+            has_secret: false,
+        }
+    }
+    #[test]
+    fn redacted_username_multibyte_first_char_never_panics() {
+        assert_eq!(
+            meta("\u{e9}lise@example.com").redacted_username(),
+            "\u{e9}***@example.com"
+        );
+        assert_eq!(meta("\u{e9}\u{e9}\u{e9}").redacted_username(), "\u{e9}***");
+        assert_eq!(meta("\u{1f600}abc").redacted_username(), "\u{1f600}***");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_unknown_favourites_must_not_crowd_out_known() {
+        // Unknown ids must not consume the favourites/recent caps
+        // before pruning, crowding out a later known applet.
+        let mut text = String::new();
+        for i in 0..MAX_FAVOURITES {
+            text.push_str(&format!("favourite=unknown-{i}\n"));
+        }
+        text.push_str("favourite=sound\n");
+        for i in 0..MAX_RECENT {
+            text.push_str(&format!("recent=unknown-{i}\n"));
+        }
+        text.push_str("recent=sound\n");
+        let st = UserState::deserialize(&text);
+        assert!(
+            st.favourites.contains("sound"),
+            "unknown favourites crowded out sound: {:?}",
+            st.favourites
+        );
+        assert!(
+            st.recent.iter().any(|id| id == "sound"),
+            "unknown recents crowded out sound: {:?}",
+            st.recent
+        );
     }
 }

@@ -40,13 +40,20 @@
 //! is bounded (entry count, normalised length, token count)
 //! and every bound that bites is reported, never silent.
 
-use crate::model::{looks_sensitive, Entry, EntryKind, History, RetentionPolicy, Source};
+use crate::model::{
+    looks_sensitive, Entry, EntryKind, History, RetentionPolicy, Source, MAX_ENTRY_BYTES,
+};
 use crate::rich::{extract_html_links, plain_text_to_rtf, rtf_to_plain_text, sanitize_html};
 use std::collections::{HashMap, HashSet};
 
 /// Most entries compared pairwise by [`near_duplicates`].
 /// Newest entries win; the rest are counted as unexamined.
 pub const MAX_ANALYSIS_ENTRIES: usize = 2_000;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one near-duplicate run (flag-set
+/// sensitive entries are O(1) and charged nothing;
+/// over-cap entries are unexamined from length alone).
+pub const MAX_ANALYSIS_SCAN_BYTES: usize = 4 << 20;
 /// Normalised text longer than this is truncated (on a char
 /// boundary) before similarity scoring.
 pub const MAX_NORMALISED_CHARS: usize = 8_192;
@@ -163,6 +170,7 @@ pub fn normalize_for_dedupe(text: &str) -> String {
         return url.chars().take(MAX_NORMALISED_CHARS).collect();
     }
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for token in text.split_whitespace() {
         let token = token.trim_matches(|c: char| !c.is_alphanumeric());
         if token.is_empty() {
@@ -170,11 +178,15 @@ pub fn normalize_for_dedupe(text: &str) -> String {
         }
         if !out.is_empty() {
             out.push(' ');
+            out_chars += 1;
         }
         for c in token.chars() {
-            out.extend(c.to_lowercase());
-            if out.chars().count() >= MAX_NORMALISED_CHARS {
-                return out;
+            for lowered in c.to_lowercase() {
+                out.push(lowered);
+                out_chars += 1;
+                if out_chars >= MAX_NORMALISED_CHARS {
+                    return out;
+                }
             }
         }
     }
@@ -310,8 +322,10 @@ impl NearDuplicateReport {
 }
 
 /// Group near-duplicate entries at or above `threshold`
-/// similarity (clamped to `0.5..=1.0`; non-finite values use
-/// [`DEFAULT_SIMILARITY_THRESHOLD`]). Grouping is transitive
+/// similarity (valid range `0.5..=1.0`; an invalid or
+/// non-finite threshold yields a report with no groups
+/// rather than being clamped/defaulted into a different
+/// question). Grouping is transitive
 /// (union-find over qualifying pairs), so a chain A~B~C forms
 /// one group even if A and C score below the threshold;
 /// `min_similarity` records the weakest link used.
@@ -320,14 +334,22 @@ impl NearDuplicateReport {
 /// would leak which secrets resemble each other. Nothing is
 /// mutated or deleted.
 pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport {
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.5, 1.0)
-    } else {
-        DEFAULT_SIMILARITY_THRESHOLD
-    };
+    let threshold_valid = threshold.is_finite() && (0.5..=1.0).contains(&threshold);
     let mut report = NearDuplicateReport::default();
     let mut candidates: Vec<&Entry> = Vec::new();
-    for entry in &history.entries {
+    let mut charged = 0usize;
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            report.sensitive_excluded += 1;
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_ANALYSIS_SCAN_BYTES
+        {
+            report.unexamined += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             report.sensitive_excluded += 1;
         } else if candidates.len() < MAX_ANALYSIS_ENTRIES {
@@ -337,6 +359,12 @@ pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport
         }
     }
     report.examined = candidates.len();
+    if !threshold_valid {
+        // Counts above still describe the history; only
+        // the grouping (the part the threshold controls)
+        // is withheld.
+        return report;
+    }
     let normalised: Vec<String> = candidates
         .iter()
         .map(|e| {
@@ -399,6 +427,13 @@ pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport
         .iter()
         .map(|n| n.split_whitespace().count().min(MAX_TOKENS_PER_ENTRY))
         .collect();
+    // Token/trigram sets are built once per entry, not
+    // once per pair: at the 2,000-entry cap the pairwise
+    // loop would otherwise rebuild ~8k-entry sets millions
+    // of times.
+    let token_sets: Vec<HashSet<&str>> = normalised.iter().map(|n| token_set(n)).collect();
+    let mut trigram_sets: Vec<Option<HashSet<(char, char, char)>>> =
+        (0..normalised.len()).map(|_| None).collect();
     for i in 0..candidates.len() {
         if normalised[i].is_empty() {
             continue;
@@ -418,7 +453,23 @@ pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport
             if lo >= 4 && (lo as f64) < threshold * (hi as f64) {
                 continue;
             }
-            let score = similarity_of_normalised(&normalised[i], &normalised[j]);
+            let score = {
+                let tokens = jaccard(&token_sets[i], &token_sets[j]);
+                if tokens >= 0.98 {
+                    tokens
+                } else {
+                    if trigram_sets[i].is_none() {
+                        trigram_sets[i] = Some(trigram_set(&normalised[i]));
+                    }
+                    if trigram_sets[j].is_none() {
+                        trigram_sets[j] = Some(trigram_set(&normalised[j]));
+                    }
+                    tokens.max(jaccard(
+                        trigram_sets[i].as_ref().expect("built above"),
+                        trigram_sets[j].as_ref().expect("built above"),
+                    ))
+                }
+            };
             if score >= threshold {
                 union(&mut parent, i, j, score);
             }
@@ -610,7 +661,13 @@ pub fn retention_forecast(
     }
     expired.sort_by(|a, b| a.created_unix.cmp(&b.created_unix).then(a.id.cmp(&b.id)));
     forecast.expired_now = expired.len();
-    forecast.expired_now_ids = expired.iter().map(|e| e.id).collect();
+    // The id list is capped like the schedule;
+    // `expired_now` stays the honest total.
+    forecast.expired_now_ids = expired
+        .iter()
+        .take(MAX_FORECAST_EVENTS)
+        .map(|e| e.id)
+        .collect();
     schedule.sort_by(|a, b| {
         a.expires_unix
             .cmp(&b.expires_unix)
@@ -783,6 +840,15 @@ pub fn history_report(history: &History, now_unix: i64) -> HistoryReport {
 
     let mut sizes: Vec<usize> = Vec::with_capacity(history.entries.len());
     for entry in &history.entries {
+        // Sensitive entries contribute the count/byte
+        // totals from `stats` only — never kind, source,
+        // age, size or copy breakdowns, and never exact
+        // oldest/newest/percentile values (with one
+        // sensitive entry those would be its exact
+        // metadata).
+        if entry.is_sensitive() {
+            continue;
+        }
         let bytes = entry.text.len();
         sizes.push(bytes);
         if entry.copy_count == 0 {
@@ -854,7 +920,7 @@ pub fn history_report(history: &History, now_unix: i64) -> HistoryReport {
     }
     sizes.sort_unstable();
     if !sizes.is_empty() {
-        report.mean_entry_bytes = report.total_bytes / sizes.len();
+        report.mean_entry_bytes = sizes.iter().sum::<usize>() / sizes.len();
         report.median_entry_bytes = percentile(&sizes, 50);
         report.p95_entry_bytes = percentile(&sizes, 95);
     }
@@ -932,7 +998,7 @@ impl HistoryReport {
 
 /// What one query term means in the `History::search`
 /// grammar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QueryTermKind {
     /// Bare text term (substring, or fuzzy when ranked).
     Text,
@@ -954,7 +1020,21 @@ pub enum QueryTermKind {
 }
 
 /// One parsed query term.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryTerm")
+            .field("raw_bytes", &self.raw.len())
+            .field("kind", &self.kind)
+            .field("value_bytes", &self.value.len())
+            .field("negated", &self.negated)
+            .field("valid", &self.valid)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryTerm {
     /// As written (lowercased, matching search semantics).
     pub raw: String,
@@ -972,7 +1052,19 @@ pub struct QueryTerm {
 /// nothing and an unknown `foo:bar` is plain text — so this
 /// is how a UI or agent explains an empty result set instead
 /// of shrugging.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryExplanation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryExplanation")
+            .field("terms", &self.terms.len())
+            .field("warnings", &self.warnings.len())
+            .field("matches_everything", &self.matches_everything)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct QueryExplanation {
     pub terms: Vec<QueryTerm>,
     /// Human-readable problems, worst first is not promised;
@@ -1100,6 +1192,10 @@ fn classify_term(raw: &str, warnings: &mut Vec<String>) -> QueryTerm {
     make(QueryTermKind::Text, body, true)
 }
 
+/// Most terms [`explain_query`] will explain; beyond this
+/// the explanation is truncated with a warning.
+pub const MAX_EXPLAIN_TERMS: usize = 128;
+
 /// Parse and diagnose a search query without running it.
 /// Mirrors `History::search` grammar exactly (AND terms,
 /// `"quoted phrases"`, `-exclude`, `#pin`, `kind:`/`source:`,
@@ -1107,20 +1203,50 @@ fn classify_term(raw: &str, warnings: &mut Vec<String>) -> QueryTerm {
 /// `minlines:`); where search silently matches nothing or
 /// falls back to text, this says so in `warnings`.
 pub fn explain_query(query: &str) -> QueryExplanation {
+    // A sensitive-looking query is never echoed back term
+    // by term (fuzzy/ranked search refuse such queries
+    // outright; the explanation surface must not become
+    // the leak they closed).
+    if looks_sensitive(query) {
+        return QueryExplanation {
+            terms: Vec::new(),
+            warnings: vec![
+                "sensitive-looking query is not explained; its terms are withheld".into(),
+            ],
+            matches_everything: false,
+        };
+    }
     let mut warnings = Vec::new();
     let mut terms = Vec::new();
     let mut rest = String::new();
+    let mut empty_phrases = 0usize;
+    let mut truncated = false;
     let mut chars = query.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '"' {
-            let phrase: String = chars.by_ref().take_while(|c| *c != '"').collect();
+            // Bounded phrase collection: a phrase flood
+            // must not allocate per phrase past the term
+            // cap, and one phrase is capped in length.
+            let mut phrase = String::new();
+            for pc in chars.by_ref() {
+                if pc == '"' {
+                    break;
+                }
+                if phrase.len() < 4096 {
+                    phrase.push(pc);
+                } else {
+                    truncated = true;
+                }
+            }
             // `take_while` consumed the closing quote if one
             // existed; detect the unterminated case by
             // checking whether input remains is unreliable
             // (a closing quote can be the last char), so
             // count quotes in the original instead below.
             if phrase.trim().is_empty() {
-                warnings.push("empty quoted phrase is ignored".into());
+                empty_phrases += 1;
+            } else if terms.len() >= MAX_EXPLAIN_TERMS {
+                truncated = true;
             } else {
                 terms.push(QueryTerm {
                     raw: format!("\"{}\"", phrase.to_lowercase()),
@@ -1130,16 +1256,43 @@ pub fn explain_query(query: &str) -> QueryExplanation {
                     valid: true,
                 });
             }
-            rest.push(' ');
-        } else {
+            if rest.len() < 131_072 {
+                rest.push(' ');
+            }
+        } else if rest.len() < 131_072 {
             rest.push(c);
+        } else {
+            truncated = true;
         }
+    }
+    if empty_phrases > 0 {
+        warnings.push("empty quoted phrase is ignored".into());
+    }
+    if truncated {
+        warnings.push(format!(
+            "query truncated to the first {MAX_EXPLAIN_TERMS} terms for explanation"
+        ));
     }
     if query.matches('"').count() % 2 == 1 {
         warnings.push("unterminated quote: the rest of the query is treated as one phrase".into());
     }
     for raw in rest.split_whitespace() {
+        // Term cap: an unbounded term flood is neither
+        // explained nor cross-checked quadratically; the
+        // truncation is reported, never silent.
+        if terms.len() >= MAX_EXPLAIN_TERMS {
+            warnings.push(format!(
+                "query truncated to the first {MAX_EXPLAIN_TERMS} terms for explanation"
+            ));
+            break;
+        }
         terms.push(classify_term(&raw.to_lowercase(), &mut warnings));
+    }
+    if terms.len() > MAX_EXPLAIN_TERMS {
+        terms.truncate(MAX_EXPLAIN_TERMS);
+        warnings.push(format!(
+            "query truncated to the first {MAX_EXPLAIN_TERMS} terms for explanation"
+        ));
     }
     // Cross-term diagnostics.
     let mut seen: HashSet<&str> = HashSet::new();
@@ -1148,12 +1301,13 @@ pub fn explain_query(query: &str) -> QueryExplanation {
             warnings.push(format!("duplicate term '{}' has no extra effect", term.raw));
         }
     }
+    let required: HashSet<(&str, QueryTermKind)> = terms
+        .iter()
+        .filter(|t| !t.negated)
+        .map(|t| (t.value.as_str(), t.kind))
+        .collect();
     for term in &terms {
-        if term.negated
-            && terms
-                .iter()
-                .any(|other| !other.negated && other.value == term.value && other.kind == term.kind)
-        {
+        if term.negated && required.contains(&(term.value.as_str(), term.kind)) {
             warnings.push(format!(
                 "'{}' is both required and excluded; nothing can match",
                 term.value
@@ -1179,6 +1333,12 @@ pub fn explain_query(query: &str) -> QueryExplanation {
             ));
         }
     }
+    // Warnings are bounded too: a duplicate-term flood
+    // must not produce an unbounded report.
+    if warnings.len() > 64 {
+        warnings.truncate(63);
+        warnings.push("further explanation warnings omitted".into());
+    }
     QueryExplanation {
         matches_everything: terms.is_empty(),
         terms,
@@ -1191,7 +1351,21 @@ pub fn explain_query(query: &str) -> QueryExplanation {
 /// entry text — and sensitive entries are explained under
 /// the same rule search uses (text terms see only the kind
 /// label), so this cannot probe secret contents.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for MatchExplanation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchExplanation")
+            .field("entry_id", &self.entry_id)
+            .field("matches", &self.matches)
+            .field("sensitive", &self.sensitive)
+            .field("reasons", &self.reasons.len())
+            .field("failures", &self.failures.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MatchExplanation {
     pub entry_id: u64,
     pub matches: bool,
@@ -1251,30 +1425,58 @@ fn term_match_reason(entry: &Entry, term: &QueryTerm, fuzzy: bool) -> Option<Str
         QueryTermKind::AfterFilter => crate::model::day_start_unix(&term.value)
             .filter(|start| entry.created_unix >= *start)
             .map(|_| format!("created on or after {}", term.value)),
+        QueryTermKind::MinCopiesFilter if sensitive => None,
         QueryTermKind::MinCopiesFilter => term
             .value
             .parse::<u32>()
             .ok()
             .filter(|n| entry.copy_count >= *n)
-            .map(|_| format!("copied {} times", entry.copy_count)),
+            .map(|_| {
+                if sensitive {
+                    "meets the copy filter (exact count withheld)".to_string()
+                } else {
+                    format!("copied {} times", entry.copy_count)
+                }
+            }),
+        QueryTermKind::MinBytesFilter if sensitive => None,
         QueryTermKind::MinBytesFilter => term
             .value
             .parse::<usize>()
             .ok()
             .filter(|n| entry.text.len() >= *n)
-            .map(|_| format!("{} bytes", entry.text.len())),
+            .map(|_| {
+                if sensitive {
+                    "meets the size filter (exact size withheld)".to_string()
+                } else {
+                    format!("{} bytes", entry.text.len())
+                }
+            }),
+        QueryTermKind::MaxBytesFilter if sensitive => None,
         QueryTermKind::MaxBytesFilter => term
             .value
             .parse::<usize>()
             .ok()
             .filter(|n| entry.text.len() <= *n)
-            .map(|_| format!("{} bytes", entry.text.len())),
+            .map(|_| {
+                if sensitive {
+                    "meets the size filter (exact size withheld)".to_string()
+                } else {
+                    format!("{} bytes", entry.text.len())
+                }
+            }),
+        QueryTermKind::MinLinesFilter if sensitive => None,
         QueryTermKind::MinLinesFilter => term
             .value
             .parse::<usize>()
             .ok()
             .filter(|n| entry.line_count() >= *n)
-            .map(|_| format!("{} lines", entry.line_count())),
+            .map(|_| {
+                if sensitive {
+                    "meets the line filter (exact count withheld)".to_string()
+                } else {
+                    format!("{} lines", entry.line_count())
+                }
+            }),
         QueryTermKind::Text => {
             if sensitive {
                 return entry
@@ -1311,6 +1513,17 @@ fn term_match_reason(entry: &Entry, term: &QueryTerm, fuzzy: bool) -> Option<Str
 /// semantics (`fuzzy: false`) or `search_ranked` semantics
 /// (`fuzzy: true`, subsequence fallback for text terms).
 pub fn explain_match(entry: &Entry, query: &str, fuzzy: bool) -> MatchExplanation {
+    if looks_sensitive(query) {
+        return MatchExplanation {
+            entry_id: entry.id,
+            matches: false,
+            sensitive: entry.is_sensitive(),
+            reasons: Vec::new(),
+            failures: vec![
+                "sensitive-looking query is not explained; its terms are withheld".into(),
+            ],
+        };
+    }
     let explained = explain_query(query);
     let mut out = MatchExplanation {
         entry_id: entry.id,
@@ -1474,8 +1687,10 @@ fn scan_html_markup(input: &str) -> (usize, usize, usize) {
                     // Name immediately before the '='.
                     let before = body[..k].trim_end();
                     let name_start = before
-                        .rfind(|c: char| c.is_whitespace() || c == '/')
-                        .map(|p| p + 1)
+                        .char_indices()
+                        .rev()
+                        .find(|(_, c)| c.is_whitespace() || *c == '/')
+                        .map(|(p, c)| p + c.len_utf8())
                         .unwrap_or(0);
                     if before[name_start..].eq_ignore_ascii_case("href") {
                         hrefs += 1;
@@ -1893,9 +2108,11 @@ mod tests {
         assert_eq!(loose.groups.len(), 1);
         assert!(!loose.groups[0].normalised_identical);
         assert!(loose.groups[0].min_similarity >= 0.7);
-        // Non-finite threshold falls back to the default.
+        // Non-finite threshold: no groups (never clamped
+        // or defaulted), counts still describe the history.
         let fallback = near_duplicates(&h, f64::NAN);
         assert_eq!(fallback.sensitive_excluded, 2);
+        assert!(fallback.groups.is_empty());
     }
 
     #[test]
@@ -1987,21 +2204,25 @@ mod tests {
         let h = demo_history(now);
         let report = history_report(&h, now);
         assert_eq!(report.total, h.entries.len());
+        // Breakdowns cover non-sensitive entries only:
+        // sensitive entries contribute count/byte totals,
+        // never kind/source/age/size facts.
+        let visible = report.total - report.sensitive;
         assert_eq!(
             report.by_kind.iter().map(|r| r.count).sum::<usize>(),
-            report.total
+            visible
         );
         assert_eq!(
             report.by_source.iter().map(|r| r.count).sum::<usize>(),
-            report.total
+            visible
         );
         assert_eq!(
             report.age_buckets.iter().map(|b| b.count).sum::<usize>(),
-            report.total
+            visible
         );
         assert_eq!(
             report.size_buckets.iter().map(|b| b.count).sum::<usize>(),
-            report.total
+            visible
         );
         assert!(report.median_entry_bytes <= report.p95_entry_bytes);
         assert!(report.largest_entry_id.is_some());

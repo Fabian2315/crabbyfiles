@@ -21,7 +21,7 @@
 //!   reported as a mismatch and does **not** silently overwrite the
 //!   detected label; only a missing label is filled in.
 
-use crate::detection::{parse_version_key, read_bounded_text, RuntimeInstall, RuntimeKind};
+use crate::detection::{read_bounded_text, RuntimeInstall, RuntimeKind};
 use std::path::PathBuf;
 
 /// A dry-run plan for asking a runtime its version. Argv is a
@@ -90,21 +90,25 @@ pub fn plan_version_probe(install: &RuntimeInstall) -> Result<VersionProbePlan, 
 }
 
 /// Read a Proton install's `version` file (the alternative
-/// [`plan_version_probe`] points at). Returns the trimmed contents
-/// when the file exists and is non-empty; `None` is an honest
-/// "no evidence", never a guessed version.
+/// [`plan_version_probe`] points at). Same evidence rules as the
+/// compatdata `version` file: a plain (non-symlink) regular file
+/// carrying one plausible version token (`9.0-4`). Multi-line,
+/// spaced, control-bearing, or symlinked contents are not
+/// evidence — the value is printed as the install's version, so
+/// accepting arbitrary text would forge that evidence (and
+/// inject terminal escapes into operator output). `None` is an
+/// honest "no evidence", never a guessed version.
 pub fn read_proton_version_file(install: &RuntimeInstall) -> Option<String> {
     if !install.kind.is_proton() {
         return None;
     }
     let path = install.executable.parent()?.join("version");
-    let text = read_bounded_text(&path, 4096).ok()?;
-    let version = text.trim().to_string();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version)
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
     }
+    let text = read_bounded_text(&path, 4096).ok()?;
+    crate::prefix::valid_proton_version(&text)
 }
 
 /// A version parsed from captured probe output.
@@ -124,23 +128,39 @@ pub struct ProbedVersion {
 /// and refuses anything else — a wrapper script printing a banner
 /// must not become a version.
 pub fn parse_version_output(stdout: &str) -> Option<ProbedVersion> {
-    let raw = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // Exactly one line, optionally LF-terminated: blank or
+    // padded lines, CR, and extra lines after the version are
+    // wrapper output, not the single line wine prints.
+    let raw = stdout.strip_suffix('\n').unwrap_or(stdout);
+    if raw.contains(['\n', '\r']) {
+        return None;
+    }
     let rest = raw.strip_prefix("wine-")?;
-    let (version, tail) = match rest.split_once(char::is_whitespace) {
-        Some((v, t)) => (v, t.trim()),
-        None => (rest, ""),
+    // One ASCII space before `(Staging)` only: tab, doubled
+    // spaces, NBSP or a line-separator are not wine output.
+    let (version, tail) = match rest.split_once(' ') {
+        Some((v, t)) => (v, Some(t)),
+        None => (rest, None),
     };
     // Dotted numeric only: 9, 9.0, 8.0.2. No suffix guessing.
-    if version.is_empty()
-        || !version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    // Components are canonical (no leading zeros) and bounded
+    // in count and width: real wine versions have at most
+    // three short components, and an unbounded one would
+    // saturate the numeric version key into collisions.
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() > 3
+        || !parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 4
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
     {
         return None;
     }
     let staging = match tail {
-        "" => false,
-        "(Staging)" => true,
+        None => false,
+        Some("(Staging)") => true,
         _ => return None,
     };
     Some(ProbedVersion {
@@ -169,6 +189,24 @@ pub enum VersionReconcile {
     },
 }
 
+/// Exact numeric components of a dotted version label, as
+/// zero-stripped digit strings: unlike the saturating sort
+/// key, two different huge components never compare equal.
+fn exact_version_key(version: &str) -> Vec<String> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let stripped = part.trim_start_matches('0');
+            if stripped.is_empty() {
+                "0".to_string()
+            } else {
+                stripped.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Compare a probed version against a detected install without
 /// mutating it.
 pub fn reconcile_version(install: &RuntimeInstall, probed: &ProbedVersion) -> VersionReconcile {
@@ -187,7 +225,7 @@ pub fn reconcile_version(install: &RuntimeInstall, probed: &ProbedVersion) -> Ve
             version: probed.version.clone(),
         };
     }
-    if parse_version_key(&install.version) == parse_version_key(&probed.version) {
+    if exact_version_key(&install.version) == exact_version_key(&probed.version) {
         VersionReconcile::Match
     } else {
         VersionReconcile::Mismatch {
@@ -275,7 +313,7 @@ mod tests {
         let p = parse_version_output("wine-9.0\n").unwrap();
         assert_eq!(p.version, "9.0");
         assert!(!p.staging);
-        let p = parse_version_output("\nwine-9.0 (Staging)\nextra\n").unwrap();
+        let p = parse_version_output("wine-9.0 (Staging)\n").unwrap();
         assert!(p.staging);
         assert_eq!(parse_version_output("wine-8.0.2").unwrap().version, "8.0.2");
         assert_eq!(parse_version_output("wine-9.22").unwrap().version, "9.22");
@@ -354,5 +392,129 @@ mod tests {
         let wine = install(RuntimeKind::Wine, "wine", "", "/usr/bin/wine");
         assert!(read_proton_version_file(&wine).is_none());
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::detection::{testutil::fixture_dir, RuntimeSource};
+
+    fn proton_at(dir: &std::path::Path) -> RuntimeInstall {
+        RuntimeInstall {
+            id: "proton:Proton 9.0".into(),
+            kind: RuntimeKind::Proton,
+            name: "Proton 9.0".into(),
+            version: "9.0".into(),
+            executable: dir.join("proton"),
+            source: RuntimeSource::Steam,
+            steam_root: None,
+        }
+    }
+
+    #[test]
+    fn proof23_proton_version_file_must_be_a_plain_token() {
+        // Seeded: the install-side version reader followed
+        // symlinks and returned any trimmed text (multi-line,
+        // control/ESC) as version evidence, printed raw —
+        // unlike proof22's strict compatdata version rules.
+        let home = fixture_dir("probe-proof23");
+        let dir = home.join("Proton 9.0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let install = proton_at(&dir);
+        for bad in [
+            "9.0\nstatus: ready\n",
+            "9.0\u{1b}[2Kforged",
+            "hello world",
+            "9.0 4",
+            "version-nine",
+        ] {
+            std::fs::write(dir.join("version"), bad).unwrap();
+            assert_eq!(read_proton_version_file(&install), None, "{bad:?}");
+        }
+        // Symlinked version file: not this install's evidence.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.join("version")).unwrap();
+            std::fs::write(home.join("elsewhere"), "9.0-4\n").unwrap();
+            std::os::unix::fs::symlink(home.join("elsewhere"), dir.join("version")).unwrap();
+            assert_eq!(read_proton_version_file(&install), None);
+            std::fs::remove_file(dir.join("version")).unwrap();
+        }
+        // A real Proton version token still reads.
+        std::fs::write(dir.join("version"), "9.0-4\n").unwrap();
+        assert_eq!(read_proton_version_file(&install).as_deref(), Some("9.0-4"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_version_output_canonical_components() {
+        for bad in [
+            "wine-09.0",
+            "wine-9.0\u{a0}(Staging)",
+            "wine-9.0\u{2028}(Staging)",
+            "wine-99999999999.0",
+            "wine-1.2.3.4.5",
+            "wine-9.00",
+        ] {
+            assert!(parse_version_output(bad).is_none(), "{bad:?} accepted");
+        }
+        assert!(parse_version_output("wine-9.0 (Staging)").is_some());
+        assert!(parse_version_output("wine-10.0").is_some());
+    }
+    #[test]
+    fn proof89_reconcile_no_saturation_collision() {
+        let install = RuntimeInstall {
+            id: "wine:wine".into(),
+            kind: RuntimeKind::Wine,
+            name: "wine".into(),
+            version: "99999999999".into(),
+            executable: PathBuf::from("/usr/bin/wine"),
+            source: crate::detection::RuntimeSource::SystemPath,
+            steam_root: None,
+        };
+        let probed = ProbedVersion {
+            raw: "wine-4294967295".into(),
+            version: "4294967295".into(),
+            staging: false,
+        };
+        assert!(matches!(
+            reconcile_version(&install, &probed),
+            VersionReconcile::Mismatch { .. }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_version_output_exact_single_line() {
+        for bad in [
+            "\nwine-9.0\n",
+            " wine-9.0\n",
+            "wine-9.0 \n",
+            "wine-9.0\r\n",
+            "wine-9.0\nextra\n",
+            "wine-9.0\nwine-10.0\n",
+            "wine-9.0\t(Staging)\n",
+            "wine-9.0  (Staging)\n",
+            "wine-9.0 (Staging) \n",
+            "wine-9.0\n\n",
+            "\u{a0}wine-9.0\n",
+        ] {
+            assert!(parse_version_output(bad).is_none(), "{bad:?} accepted");
+        }
+        assert_eq!(parse_version_output("wine-9.0\n").unwrap().version, "9.0");
+        assert!(
+            parse_version_output("wine-9.0 (Staging)\n")
+                .unwrap()
+                .staging
+        );
+        assert_eq!(parse_version_output("wine-8.0.2").unwrap().version, "8.0.2");
     }
 }

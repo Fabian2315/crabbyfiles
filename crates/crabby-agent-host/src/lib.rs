@@ -42,13 +42,21 @@ pub fn sanitize_display(text: &str) -> String {
 /// lines), bidi embeddings/overrides/isolates and marks (reorder
 /// what the human reads), zero-width and word-joiner formats
 /// (hide text), interlinear annotation anchors, soft hyphen,
-/// Hangul/Khmer fillers (invisible padding), and the object
-/// replacement character.
+/// Hangul/Khmer fillers (invisible padding), Ogham space mark
+/// (blank), Egyptian hieroglyph format controls, unassigned
+/// specials, noncharacters (including every plane's
+/// `*FFFE`/`*FFFF`), and the object replacement character.
 fn is_display_forgery(c: char) -> bool {
     c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
         || matches!(
             c,
-            '\u{00ad}'
+            '\u{00a0}'
+                | '\u{1680}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{00ad}'
                 | '\u{034f}'
                 | '\u{061c}'
                 | '\u{115f}'..='\u{1160}'
@@ -56,7 +64,18 @@ fn is_display_forgery(c: char) -> bool {
                 | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{202f}'
+                | '\u{205f}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3000}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
                 | '\u{3164}'
                 | '\u{feff}'
                 | '\u{ffa0}'
@@ -220,6 +239,12 @@ pub fn fully_shown(original: &str, shown_lines: &[String]) -> bool {
     if shown_lines.is_empty() {
         return original.is_empty();
     }
+    // An empty drawn line is not a wrap point: it must not
+    // vouch for a dropped leading space (`" copy"` shown as
+    // `["", "copy"]`).
+    if !original.is_empty() && shown_lines.iter().any(|line| line.is_empty()) {
+        return false;
+    }
     // Set of byte offsets in `original` reachable after each line.
     let mut reachable = vec![0usize];
     for (idx, line) in shown_lines.iter().enumerate() {
@@ -265,8 +290,352 @@ pub const FIELD_DISPLAY_LIMIT: usize = 2_048;
 /// human cannot eyeball a binding that is not the real digest.
 pub const PLAN_HASH_HEX_LEN: usize = 64;
 
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn plan_hash_well_formed(hash: &str) -> bool {
-    hash.len() == PLAN_HASH_HEX_LEN && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    // Canonical form only: `sha256::to_hex` emits lowercase, so
+    // an uppercase digest is not the binding the host issued.
+    // All-zero is the unhashed/default digest: it binds the
+    // approval to no plan and must not read as a real binding.
+    hash.len() == PLAN_HASH_HEX_LEN && is_lower_hex(hash) && hash.bytes().any(|b| b != b'0')
+}
+
+/// Structural JSON validation for the arguments rendering: a
+/// manually built view must not be approvable carrying text
+/// that merely starts/ends like JSON (`{"a":"unterminated}`,
+/// trailing commas, duplicate keys an executor would resolve
+/// last-wins, non-canonical numerics compact rendering never
+/// emits). One deliberate extension: the sanitized display
+/// escapes format characters as `\\u{202e}` inside strings,
+/// which is not re-parseable JSON, so that escape form is
+/// accepted inside string literals, only for the format
+/// characters the sanitizer escapes that way, and only in the
+/// exact byte spelling it emits (`\\u{202e}`, lowercase, no
+/// leading zeros). Likewise `\\u00xx` is accepted only for a
+/// control with no short escape, in the compact renderer's
+/// lowercase spelling; printable, short-form, slash, and
+/// surrogate-pair spellings are never emitted. Duplicate object
+/// keys are compared after escape decoding, so an escaped
+/// spelling of an earlier key still collides. Numeric literals
+/// must be in the range the host parser names faithfully.
+fn arguments_json_well_formed(text: &str) -> bool {
+    // Compact rendering has no outer padding; trim-repaired
+    // arguments are not the rendering the host produced.
+    if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0;
+    let ok = parse_json_container(&chars, &mut pos, 0);
+    ok && pos == chars.len()
+}
+
+fn skip_json_ws(chars: &[char], pos: &mut usize) {
+    while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\n' | '\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_container(chars: &[char], pos: &mut usize, depth: usize) -> bool {
+    if depth > 64 || *pos >= chars.len() {
+        return false;
+    }
+    match chars[*pos] {
+        '{' => {
+            *pos += 1;
+            skip_json_ws(chars, pos);
+            if *pos < chars.len() && chars[*pos] == '}' {
+                *pos += 1;
+                return true;
+            }
+            let mut keys: Vec<Vec<u32>> = Vec::new();
+            loop {
+                skip_json_ws(chars, pos);
+                let Some(key) = parse_json_string(chars, pos) else {
+                    return false;
+                };
+                if keys.contains(&key) {
+                    return false;
+                }
+                keys.push(key);
+                skip_json_ws(chars, pos);
+                if *pos >= chars.len() || chars[*pos] != ':' {
+                    return false;
+                }
+                *pos += 1;
+                if !parse_json_value(chars, pos, depth + 1) {
+                    return false;
+                }
+                skip_json_ws(chars, pos);
+                match chars.get(*pos) {
+                    Some(',') => *pos += 1,
+                    Some('}') => {
+                        *pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        '[' => {
+            *pos += 1;
+            skip_json_ws(chars, pos);
+            if *pos < chars.len() && chars[*pos] == ']' {
+                *pos += 1;
+                return true;
+            }
+            loop {
+                if !parse_json_value(chars, pos, depth + 1) {
+                    return false;
+                }
+                skip_json_ws(chars, pos);
+                match chars.get(*pos) {
+                    Some(',') => *pos += 1,
+                    Some(']') => {
+                        *pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn parse_json_value(chars: &[char], pos: &mut usize, depth: usize) -> bool {
+    skip_json_ws(chars, pos);
+    match chars.get(*pos) {
+        Some('{') | Some('[') => parse_json_container(chars, pos, depth),
+        Some('"') => parse_json_string(chars, pos).is_some(),
+        Some('t') => parse_json_literal(chars, pos, "true"),
+        Some('f') => parse_json_literal(chars, pos, "false"),
+        Some('n') => parse_json_literal(chars, pos, "null"),
+        Some('-') | Some('0'..='9') => parse_json_number(chars, pos),
+        _ => false,
+    }
+}
+
+fn parse_json_literal(chars: &[char], pos: &mut usize, literal: &str) -> bool {
+    if chars[*pos..].starts_with(&literal.chars().collect::<Vec<_>>()) {
+        *pos += literal.len();
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_json_number(chars: &[char], pos: &mut usize) -> bool {
+    let start = *pos;
+    if chars.get(*pos) == Some(&'-') {
+        *pos += 1;
+    }
+    // Canonical integer part: `0` alone or non-zero-led digits;
+    // `01`, `+1`, `.5` are not compact-JSON numerics.
+    match chars.get(*pos) {
+        Some('0') => *pos += 1,
+        Some('1'..='9') => {
+            while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                *pos += 1;
+            }
+        }
+        _ => return false,
+    }
+    let mut integer_form = true;
+    if chars.get(*pos) == Some(&'.') {
+        integer_form = false;
+        *pos += 1;
+        if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            *pos += 1;
+        }
+    }
+    if matches!(chars.get(*pos), Some('e') | Some('E')) {
+        integer_form = false;
+        *pos += 1;
+        if matches!(chars.get(*pos), Some('+') | Some('-')) {
+            *pos += 1;
+        }
+        if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            *pos += 1;
+        }
+    }
+    json_number_in_host_range(&chars[start..*pos], integer_form)
+}
+
+/// The host JSON parser (`crabby-agent`) stores numbers as f64
+/// and refuses literals it cannot name faithfully: overflow to
+/// non-finite, nonzero mantissas underflowing to zero or a
+/// subnormal, integer literals beyond exact f64 range, and
+/// non-integer spellings that round to a neighbouring integer
+/// at/above 2^53. An approvable rendering must not carry a
+/// number the executor would refuse or read as a different
+/// value than the human approved, so mirror those refusals.
+fn json_number_in_host_range(literal: &[char], integer_form: bool) -> bool {
+    let text: String = literal.iter().collect();
+    if integer_form {
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        if digits.len() > 16 || (digits.len() == 16 && digits > "9007199254740992") {
+            return false;
+        }
+    }
+    let Ok(n) = text.parse::<f64>() else {
+        return false;
+    };
+    if !n.is_finite() || (n != 0.0 && n.abs() < f64::MIN_POSITIVE) {
+        return false;
+    }
+    if n == 0.0 {
+        // `0e999` is exactly zero; a nonzero mantissa that
+        // underflowed to zero is not the value written.
+        let mantissa = text.split(['e', 'E']).next().unwrap_or(&text);
+        if mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+            return false;
+        }
+    }
+    if n.abs() >= 9_007_199_254_740_992.0 && n.abs() < 1e17 {
+        // Refuse unless the literal denotes exactly the f64
+        // value (`9007199254740993.0` rounds to ...992).
+        // Scientific magnitudes like 1e30 are approximate by
+        // convention and exempt, as in the host parser.
+        let exact = format!("{:.0}", n.abs());
+        let body = text.strip_prefix('-').unwrap_or(&text);
+        let (mantissa, exp) = match body.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i64>().unwrap_or(0)),
+            None => (body, 0),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (mantissa, ""),
+        };
+        let digits = format!("{int_part}{frac_part}");
+        let digits = digits.trim_start_matches('0');
+        let shift = exp - frac_part.len() as i64;
+        let literal = if digits.is_empty() {
+            "0".to_string()
+        } else if shift >= 0 {
+            format!("{digits}{}", "0".repeat(shift as usize))
+        } else {
+            let cut = digits.len() as i64 + shift;
+            if cut <= 0 {
+                String::new()
+            } else {
+                let (head, tail) = digits.split_at(cut as usize);
+                if tail.bytes().all(|b| b == b'0') {
+                    head.to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if literal != exact {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse one string literal, returning its decoded code points
+/// (for duplicate-key comparison) or `None` if malformed.
+fn parse_json_string(chars: &[char], pos: &mut usize) -> Option<Vec<u32>> {
+    if chars.get(*pos) != Some(&'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut decoded = Vec::new();
+    loop {
+        let c = *chars.get(*pos)?;
+        *pos += 1;
+        match c {
+            '"' => return Some(decoded),
+            '\\' => {
+                let esc = *chars.get(*pos)?;
+                *pos += 1;
+                match esc {
+                    '"' => decoded.push('"' as u32),
+                    '\\' => decoded.push('\\' as u32),
+                    'b' => decoded.push(0x08),
+                    'f' => decoded.push(0x0c),
+                    'n' => decoded.push('\n' as u32),
+                    'r' => decoded.push('\r' as u32),
+                    't' => decoded.push('\t' as u32),
+                    'u' => {
+                        if chars.get(*pos) == Some(&'{') {
+                            // Sanitized-display escape `\u{202e}`.
+                            *pos += 1;
+                            let start = *pos;
+                            let mut value: u32 = 0;
+                            while chars.get(*pos).is_some_and(|c| c.is_ascii_hexdigit()) {
+                                value = value
+                                    .checked_mul(16)?
+                                    .checked_add(chars[*pos].to_digit(16)?)?;
+                                *pos += 1;
+                            }
+                            // Only the escape the sanitizer
+                            // itself emits: a display-forgery
+                            // character. A brace-escaped ordinary
+                            // letter or surrogate half is not a
+                            // host rendering and must not evade
+                            // duplicate-key equivalence.
+                            // Byte-canonical: exactly the
+                            // `{:x}` spelling the sanitizer
+                            // emits, no leading zeros or
+                            // uppercase hex.
+                            let spelling: String = chars[start..*pos].iter().collect();
+                            if *pos == start
+                                || *pos - start > 6
+                                || chars.get(*pos) != Some(&'}')
+                                || spelling != format!("{value:x}")
+                                || !char::from_u32(value).is_some_and(is_display_forgery)
+                            {
+                                return None;
+                            }
+                            *pos += 1;
+                            decoded.push(value);
+                        } else {
+                            // Byte-canonical: compact rendering
+                            // emits `\\u00xx` only for a control
+                            // with no short escape, lowercase.
+                            // Printable characters, short-form
+                            // controls, format characters (brace
+                            // escape above), and surrogate halves
+                            // are never spelled this way.
+                            let start = *pos;
+                            let unit = parse_json_hex4(chars, pos)?;
+                            let spelling: String = chars[start..*pos].iter().collect();
+                            if unit >= 0x20
+                                || matches!(unit, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d)
+                                || spelling != format!("{unit:04x}")
+                            {
+                                return None;
+                            }
+                            decoded.push(unit);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            c if (c as u32) < 0x20 => return None,
+            c => decoded.push(c as u32),
+        }
+    }
+}
+
+fn parse_json_hex4(chars: &[char], pos: &mut usize) -> Option<u32> {
+    let mut value: u32 = 0;
+    for _ in 0..4 {
+        value = value * 16 + chars.get(*pos)?.to_digit(16)?;
+        *pos += 1;
+    }
+    Some(value)
 }
 
 /// One pending request flattened for rendering. `Debug` is
@@ -343,12 +712,84 @@ impl RequestView {
         if now_unix > i64::MIN / 2 && self.expires_at > now_unix.saturating_add(600) {
             blockers.push("request expiry beyond confirmation TTL");
         }
+        if self.token.trim().is_empty() {
+            blockers.push("request token empty");
+        } else if self.token.len() > 128
+            || self
+                .token
+                .chars()
+                .any(|c| c.is_whitespace() || is_display_forgery(c))
+        {
+            blockers.push("request token malformed");
+        }
+        // The short hash is drawn raw: `plan_hash_valid` must not
+        // vouch for a forged display string, and an invalid hash
+        // must carry exactly the placeholder `from_request` sets.
+        let short_ok = if self.plan_hash_valid {
+            self.plan_hash_short.len() == 16
+                && is_lower_hex(&self.plan_hash_short)
+                && self.plan_hash_short.bytes().any(|b| b != b'0')
+        } else {
+            self.plan_hash_short == "<invalid plan hash>"
+        };
+        if !short_ok {
+            blockers.push("plan hash display malformed");
+        }
+        if self.arguments.trim().is_empty() {
+            blockers.push("request arguments empty");
+        }
+        // Fields are sanitized by from_request; a manually built
+        // view carrying raw controls/format chars must not be
+        // offered for approval as if it were the sanitized view.
+        if [
+            &self.actor,
+            &self.action_id,
+            &self.description,
+            &self.plan,
+            &self.arguments,
+        ]
+        .iter()
+        .any(|text| text.chars().any(is_display_forgery))
+        {
+            blockers.push("request text not sanitized");
+        }
         if self.actor.trim().is_empty()
             || self.action_id.trim().is_empty()
             || self.description.trim().is_empty()
             || self.plan.trim().is_empty()
         {
             blockers.push("request fields empty");
+        }
+        // Actor padding / double spacing impersonates another
+        // actor in the prompt; a malformed action id is not a
+        // catalog action the human can verify.
+        if self.actor.trim() != self.actor || self.actor.contains("  ") {
+            blockers.push("actor label malformed");
+        }
+        let action_shape_ok = !self.action_id.is_empty()
+            && self.action_id.split('.').all(|segment| {
+                !segment.is_empty()
+                    && segment.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+                    && segment
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && segment
+                        .bytes()
+                        .last()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+        if !action_shape_ok {
+            blockers.push("action id malformed");
+        }
+        // Arguments are the exact JSON the host will execute;
+        // a manually built view carrying non-JSON, duplicate
+        // keys, or trailing junk must not be approvable as if
+        // it were that JSON.
+        if !arguments_json_well_formed(&self.arguments) {
+            blockers.push("request arguments not valid JSON");
         }
         if self.arguments_truncated {
             blockers.push("arguments truncated");
@@ -531,7 +972,10 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     // Total-pixel cap too: 16384x16384 would otherwise try to
     // allocate ~1 GiB of raw scanlines for one screenshot.
     const MAX_PIXELS: u64 = 33_554_432; // 8192 x 4096
-    if width == 0
+                                        // Exact pixel count only: a short buffer padded with
+                                        // transparent black is a false screenshot, not evidence.
+    if pixels.len() as u64 != u64::from(width) * u64::from(height)
+        || width == 0
         || height == 0
         || width > MAX_DIM
         || height > MAX_DIM
@@ -710,6 +1154,27 @@ mod tests {
         // Hostile timestamps saturate.
         view.expires_at = i64::MIN;
         assert_eq!(view.seconds_left(i64::MAX), 0);
+    }
+
+    #[test]
+    fn proof47_display_and_approval_false_ready() {
+        for c in ['\u{2800}', '\u{00a0}', '\u{2007}', '\u{202f}', '\u{3000}'] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+        }
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        view.token = "  ".into();
+        assert!(!view.approvable_at(1_000), "empty token approvable");
+        view.token = "tok".into();
+        view.description = "ok\nforged".into();
+        assert!(!view.approvable_at(1_000), "raw control approvable");
+        view.description = "ok".into();
+        view.arguments = String::new();
+        assert!(!view.approvable_at(1_000), "empty arguments approvable");
+        // Short pixel buffer is no screenshot, not a padded one.
+        assert!(encode_png_argb(&[0xff112233], 2, 1).is_empty());
+        assert!(encode_png_argb(&[0xff112233, 0xff445566, 0], 2, 1).is_empty());
     }
 
     #[test]
@@ -998,12 +1463,23 @@ impl AuditRow {
             action_id,
             outcome: entry.outcome,
             detail: sanitize_display_bounded(&entry.detail, AUDIT_DETAIL_DISPLAY_LIMIT).0,
-            undo_id: entry
-                .undo_id
-                .as_ref()
-                .map(|u| sanitize_display_bounded(u, 128).0),
+            undo_id: entry.undo_id.as_ref().map(|u| {
+                // Only the canonical undo_+32-lower-hex shape is
+                // a real undo id; anything else is not vouched
+                // for as one in the audit viewer.
+                let canonical = u
+                    .strip_prefix("undo_")
+                    .is_some_and(|rest| rest.len() == 32 && is_lower_hex(rest));
+                if canonical {
+                    u.clone()
+                } else {
+                    "<invalid>".into()
+                }
+            }),
             hash_short: entry.hash.as_ref().map(|h| {
-                if h.len() <= 128 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // Only a full canonical SHA-256 digest earns a
+                // prefix; empty/short/uppercase is not a hash.
+                if plan_hash_well_formed(h) {
                     h.chars().take(12).collect()
                 } else {
                     "<invalid>".into()
@@ -1080,7 +1556,7 @@ fn demo_entry(
 /// connected to any host; exporting it exports demo data and
 /// the window says so.
 pub fn demo_audit_entries(now_unix: i64) -> Vec<AuditEntry> {
-    let t = now_unix - 3 * 3600;
+    let t = now_unix.saturating_sub(3 * 3600);
     vec![
         demo_entry(
             41,
@@ -1459,5 +1935,327 @@ mod audit_view_tests {
         assert!(descs.iter().any(|d| d.host_confirmation_only));
         assert!(descs.iter().any(|d| !d.available));
         assert!(descs.iter().any(|d| d.mutates && d.requires_confirmation));
+    }
+}
+
+#[cfg(test)]
+mod proof66_tests {
+    use super::*;
+
+    #[test]
+    fn proof66_sanitize_covers_blank_format_and_noncharacters() {
+        for c in [
+            '\u{1680}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+            assert!(shown.contains("\\u{"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn proof66_hashes_must_be_canonical_lowercase_sha256() {
+        // plan_hash is sha256 to_hex: lowercase only.
+        assert!(!plan_hash_well_formed(&"A".repeat(64)));
+        assert!(!plan_hash_well_formed(&format!("{}A", "a".repeat(63))));
+        assert!(plan_hash_well_formed(&"a".repeat(64)));
+        // Audit hash_short: only a full canonical digest earns a
+        // prefix; empty/short/uppercase is invalid, not a hash.
+        for bad in ["", "ab", &"a".repeat(63), &"A".repeat(64), &"a".repeat(65)] {
+            let mut entry = demo_audit_entries(1_700_100_000).remove(0);
+            entry.hash = Some(bad.to_string());
+            let row = AuditRow::from_entry(&entry);
+            assert_eq!(row.hash_short.as_deref(), Some("<invalid>"), "hash {bad:?}");
+        }
+        let mut entry = demo_audit_entries(1_700_100_000).remove(0);
+        entry.undo_id = Some(String::new());
+        assert_eq!(
+            AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
+    }
+
+    #[test]
+    fn proof66_approval_rejects_malformed_hash_display_and_token() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        // plan_hash_valid alone must not vouch for a forged short
+        // display string (it is drawn raw in the detail panel).
+        for bad_short in [
+            "",
+            "abc",
+            "9f2c41aa07b3d5e",
+            "9F2C41AA07B3D5E1",
+            "ok\nforged line!",
+        ] {
+            view.plan_hash_short = bad_short.into();
+            assert!(!view.approvable_at(1_000), "short {bad_short:?} approvable");
+        }
+        view.plan_hash_short = "9f2c41aa07b3d5e1".into();
+        assert!(view.approvable_at(1_000));
+        for bad_token in ["tok en", "tok\n", "tok\u{202e}", &"x".repeat(129)] {
+            view.token = bad_token.to_string();
+            assert!(!view.approvable_at(1_000), "token {bad_token:?} approvable");
+        }
+    }
+
+    #[test]
+    fn proof66_demo_audit_entries_saturate_hostile_now() {
+        assert_eq!(demo_audit_entries(i64::MIN).len(), 16);
+        assert_eq!(demo_audit_entries(i64::MAX).len(), 16);
+    }
+}
+
+#[cfg(test)]
+mod proof86_tests {
+    use super::*;
+
+    #[test]
+    fn proof86_approval_view_shape_blockers() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        view.actor = " agent".into();
+        assert!(!view.approvable_at(1_000), "padded actor");
+        view.actor = "agent  x".into();
+        assert!(!view.approvable_at(1_000), "double-spaced actor");
+        view.actor = "agent".into();
+        view.action_id = "not an id!!".into();
+        assert!(!view.approvable_at(1_000), "malformed action id");
+        view.action_id = "notes.create_note".into();
+        view.arguments = "not json".into();
+        assert!(!view.approvable_at(1_000), "non-JSON arguments");
+        view.arguments = "{\"title\":\"x\"} trailing".into();
+        assert!(!view.approvable_at(1_000), "trailing junk after JSON");
+    }
+
+    #[test]
+    fn proof86_display_and_audit_row_shapes() {
+        for c in ['\u{17b4}', '\u{17b5}'] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+        }
+        assert!(!fully_shown(" copy", &["".into(), "copy".into()]));
+        let mut entry = demo_audit_entries(1_000_000).remove(4);
+        entry.undo_id = Some("undo_NOTHEX".into());
+        assert_eq!(
+            AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
+        entry.undo_id = Some(format!("undo_{}", "A".repeat(32)));
+        assert_eq!(
+            AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof122_tests {
+    use super::*;
+
+    #[test]
+    fn proof122_arguments_must_be_structurally_valid_json() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        for bad in [
+            // Unbalanced / mismatched / unterminated shapes the
+            // old starts-with/ends-with check vouched for.
+            "{\"a\":1]",
+            "{\"a\":\"unterminated}",
+            "{\"a\":[1,2}]",
+            "{\"a\":1,}",
+            "{\"a\" 1}",
+            "{\"a\":}",
+            "{,}",
+            "[1,,2]",
+            // Duplicate keys: executor last-wins would run a
+            // different value than the first one the human reads,
+            // including a \u-escaped spelling of the same key.
+            "{\"path\":\"safe.txt\",\"path\":\"evil.txt\"}",
+            "{\"path\":\"safe.txt\",\"\\u0070ath\":\"evil.txt\"}",
+            // Non-canonical numerics / literals compact JSON
+            // from the host never emits.
+            "{\"n\":01}",
+            "{\"n\":+1}",
+            "{\"n\":.5}",
+            "{\"n\":1.}",
+            "{\"n\":NaN}",
+            "{\"n\":Infinity}",
+            "{\"n\":tru}",
+            // Trim-repaired padding: compact rendering has none.
+            " {\"a\":1}",
+            "{\"a\":1} ",
+            "{\"a\":1}\n",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"a\":1}",
+            "{\"a\":[1,2.5e3,true,null,\"x\"]}",
+            "{\"a\":{\"k\":1},\"b\":{\"k\":2}}",
+            "{\"a\":\"brace } and bracket ] in string\"}",
+            // Sanitized format-char escape inside a string.
+            "{\"a\":\"x\\u{202e}y\"}",
+            "[]",
+            "{}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
+    }
+
+    #[test]
+    fn proof122_zero_plan_hash_is_not_a_binding() {
+        assert!(!plan_hash_well_formed(&"0".repeat(64)));
+        assert!(plan_hash_well_formed(&format!("{}1", "0".repeat(63))));
+        let mut view = demo_requests(1_000).remove(0);
+        view.plan_hash_short = "0".repeat(16);
+        assert!(!view.approvable_at(1_000), "all-zero short hash approvable");
+        let mut entry = demo_audit_entries(1_000_000).remove(0);
+        entry.hash = Some("0".repeat(64));
+        assert_eq!(
+            AuditRow::from_entry(&entry).hash_short.as_deref(),
+            Some("<invalid>")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof129_tests {
+    use super::*;
+
+    #[test]
+    fn proof129_arguments_numeric_range_matches_host_parser() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        for bad in [
+            // Overflow to non-finite: host parser refuses, and a
+            // re-parse would silently become null/inf.
+            "{\"n\":1e999}",
+            "{\"n\":-1e999}",
+            "{\"n\":1e999999999999999999}",
+            // Underflow: nonzero mantissa collapsing to zero or
+            // a subnormal is not the value written.
+            "{\"n\":1e-999}",
+            "{\"n\":1e-320}",
+            "{\"n\":5e-324}",
+            // Integer literals beyond exact f64 range round to a
+            // neighbouring integer and collide in plan hashes.
+            "{\"n\":9007199254740993}",
+            "{\"n\":-9007199254740993}",
+            "{\"n\":123456789012345678901234567890}",
+            // Same rounding via non-integer spellings in the
+            // exact-comparison band.
+            "{\"n\":9007199254740993.0}",
+            "{\"n\":9.007199254740993e15}",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"n\":9007199254740992}",
+            "{\"n\":-9007199254740992}",
+            "{\"n\":9007199254740992.0}",
+            "{\"n\":1e30}",
+            "{\"n\":1e308}",
+            "{\"n\":1.7976931348623157e308}",
+            "{\"n\":1e-300}",
+            "{\"n\":2.2250738585072014e-308}",
+            "{\"n\":0e999}",
+            "{\"n\":0.0}",
+            "{\"n\":-0}",
+            "{\"n\":2.5e3}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
+    }
+
+    #[test]
+    fn proof129_brace_escape_only_for_sanitized_format_chars() {
+        let mut view = demo_requests(1_000).remove(0);
+        for bad in [
+            // `\u{...}` is the sanitized-display escape for
+            // format characters only; a brace-escaped ordinary
+            // letter is not a rendering the host produces, and
+            // surrogate halves spelled this way must not evade
+            // duplicate-key equivalence with the astral char.
+            "{\"path\":\"safe.txt\",\"\\u{70}ath\":\"evil.txt\"}",
+            "{\"a\":\"\\u{70}\"}",
+            "{\"a\":\"\\u{22}\"}",
+            "{\"a\":\"\\u{5c}\"}",
+            "{\"\\ud83d\\ude00\":1,\"\\u{d83d}\\u{de00}\":2}",
+            "{\"a\":\"\\u{d800}\"}",
+            // Duplicate keys across escape spellings of a
+            // format character still collide.
+            "{\"a\\u{202e}b\":1,\"a\\u202eb\":2}",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"a\":\"x\\u{202e}y\"}",
+            "{\"a\":\"x\\u{200b}y\"}",
+            "{\"a\":\"x\\u{1d173}y\"}",
+            "{\"\\u{202e}\":1,\"b\":2}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof164_tests {
+    use super::*;
+
+    #[test]
+    fn proof164_argument_escapes_are_byte_canonical() {
+        let mut view = demo_requests(1_000).remove(0);
+        for bad in [
+            // The sanitizer emits `\u{202e}`: lowercase hex, no
+            // leading zeros. Other spellings are not a host
+            // rendering and must not be approvable as one.
+            "{\"a\":\"x\\u{0202e}y\"}",
+            "{\"a\":\"x\\u{202E}y\"}",
+            "{\"a\":\"x\\u{00202e}y\"}",
+            // Compact JSON escapes only `"` `\` and controls
+            // (short forms where they exist, `\u00xx` lowercase
+            // otherwise); format chars arrive brace-escaped.
+            // Printable, short-form, uppercase, slash, and
+            // surrogate-pair spellings are never emitted.
+            "{\"a\":\"\\u0070\"}",
+            "{\"a\":\"\\u202e\"}",
+            "{\"a\":\"\\u000a\"}",
+            "{\"a\":\"\\u000B\"}",
+            "{\"a\":\"x\\/y\"}",
+            "{\"a\":\"\\ud83d\\ude00\"}",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"a\":\"x\\u{202e}y\"}",
+            "{\"a\":\"x\\u{1d173}y\"}",
+            // Canonical compact escapes: short forms and the
+            // lowercase \u00xx for a control with no short form.
+            "{\"a\":\"x\\ny\\t\\\"z\\\\\"}",
+            "{\"a\":\"x\\u000by\"}",
+            "{\"a\":\"\u{1f600}\"}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
     }
 }

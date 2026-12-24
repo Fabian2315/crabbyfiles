@@ -433,14 +433,15 @@ impl AgentApi {
             );
             Ok(())
         } else {
-            self.log(
-                now,
-                "focus",
-                format!("no window {id}"),
-                false,
-                "no state changed",
-            );
-            Err(format!("no window {id}"))
+            // Exists but on a hidden workspace is a different
+            // refusal from no such window; say which.
+            let reason = if self.wm.window(id).is_some() {
+                format!("window {id} is on a hidden workspace; switch to it first")
+            } else {
+                format!("no window {id}")
+            };
+            self.log(now, "focus", reason.clone(), false, "no state changed");
+            Err(reason)
         }
     }
 

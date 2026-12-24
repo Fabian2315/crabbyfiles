@@ -47,6 +47,7 @@ use crabby_text::Font;
 
 use crate::canvas::Canvas;
 use crate::document::TextObject;
+use crate::imaging::is_consistent_canvas;
 
 /// Font-size range the GUI slider offers, in canvas pixels.
 pub const TEXT_SIZE_MIN: f32 = 12.0;
@@ -73,22 +74,11 @@ fn snap_boundary(s: &str, pos: usize) -> usize {
 }
 
 /// Bidi/format controls that must never reach the entry or
-/// a project file: they reorder or hide text invisibly
-/// (trojan-source style) and no paint text needs them.
-/// ZWJ (U+200D) and ZWNJ (U+200C) are deliberately kept —
-/// Persian/Arabic shaping and emoji sequences need them.
-fn is_format_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
-}
+/// a project file: the canonical set in
+/// [`crate::canonical::is_format_control`] (proof round 9).
+/// ZWJ/ZWNJ and variation selectors are kept — shaping and
+/// emoji sequences need them.
+use crate::canonical::{is_format_control, is_invisible_name_char};
 
 /// Drop control characters (including line breaks: a
 /// composition is one inline run at the entry caret) from
@@ -270,7 +260,21 @@ fn last_grapheme_start(s: &str) -> usize {
     if s.ends_with("\r\n") {
         return s.len() - 2;
     }
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    // Only the tail can belong to the last cluster; collecting
+    // every char index of a hand-built megabyte entry just to
+    // delete one cluster is an unbounded allocation. The
+    // lookback cap is far past any real cluster (and past the
+    // 512-char entry cap, where this stays exact).
+    let tail_start = s
+        .char_indices()
+        .rev()
+        .nth(1023)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let chars: Vec<(usize, char)> = s[tail_start..]
+        .char_indices()
+        .map(|(i, c)| (i + tail_start, c))
+        .collect();
     if chars.is_empty() {
         return s.len();
     }
@@ -402,6 +406,9 @@ impl CandidateList {
     /// selection moved would otherwise hide it); a backend
     /// window that already contains it is kept as supplied.
     pub fn new(items: Vec<String>, selected: usize, page_start: usize, page_size: usize) -> Self {
+        // Clamp before any arithmetic: start + usize::MAX
+        // overflowed (debug panic) in the page-window test.
+        let page_size = page_size.min(CANDIDATE_MAX_ITEMS);
         // Remap indices through the empty-item filter:
         // ["", "A", "B"] with selected=1 means "A", not "B".
         let mut kept: Vec<String> = Vec::new();
@@ -677,14 +684,17 @@ const MAX_MEASURED_DIM: f32 = 1_000_000.0;
 pub fn measure_entry(font: &Font, entry: &TextEntry) -> (f32, f32) {
     let size = effective_size(entry.size);
     let bold_dx = if entry.bold { bold_offset(size) } else { 0.0 };
-    let width = entry
-        .text
+    // Measure only what the entry cap allows: a hand-built
+    // entry past TEXT_MAX_CHARS must not make measuring scan
+    // (or lay out) unbounded text.
+    let capped: String = entry.text.chars().take(TEXT_MAX_CHARS).collect();
+    let width = capped
         .split('\n')
         .map(|line| font.measure(line, size))
         .filter(|w| w.is_finite())
         .fold(0.0f32, f32::max)
         + bold_dx;
-    let height = entry.line_count() as f32 * entry.line_height();
+    let height = capped.split('\n').count() as f32 * entry.line_height();
     (
         width.clamp(0.0, MAX_MEASURED_DIM),
         height.clamp(0.0, MAX_MEASURED_DIM),
@@ -709,7 +719,14 @@ fn bold_offset(size: f32) -> f32 {
 /// billions of out-of-bounds pixels or paint at the origin
 /// through a saturating float cast.
 pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> usize {
-    if entry.is_blank() || !entry.x.is_finite() || !entry.y.is_finite() {
+    // An inconsistent canvas (truncated buffer, over-cap
+    // dims) accepts no writes; reporting touched pixels for
+    // it would be a false success.
+    if !is_consistent_canvas(canvas)
+        || entry.is_blank()
+        || !entry.x.is_finite()
+        || !entry.y.is_finite()
+    {
         return 0;
     }
     let size = effective_size(entry.size);
@@ -734,13 +751,32 @@ pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> u
     let margin = size * 2.0 + 64.0;
     let (cw, ch) = (canvas.width as f32, canvas.height as f32);
     let mut touched: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-    for (row, line) in entry.text.split('\n').enumerate() {
+    // Rasterize at most the entry cap of characters, however
+    // much text a hand-built entry carries. Cap before
+    // splitting so a huge hand-built line is never scanned
+    // whole, and charge each newline only between lines:
+    // charging a phantom leading newline dropped the 512th
+    // character of an exactly-at-cap entry from the raster
+    // while the model retained it.
+    let capped: String = entry.text.chars().take(TEXT_MAX_CHARS).collect();
+    let mut budget = TEXT_MAX_CHARS;
+    for (row, line) in capped.split('\n').enumerate() {
+        if budget == 0 {
+            break;
+        }
+        if row > 0 {
+            budget = budget.saturating_sub(1); // the newline itself
+        }
         let baseline = entry.y + ascent + row as f32 * entry.line_height();
         if !baseline.is_finite() || baseline < -margin || baseline > ch + margin {
             continue;
         }
         let mut pen = entry.x;
         for ch in line.chars() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
             // Advances are non-negative, so once the pen is
             // past the right edge (plus bearing margin) the
             // rest of the line is too.
@@ -793,6 +829,25 @@ pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> u
     touched.len()
 }
 
+/// Family name within the project byte cap, control/format
+/// characters dropped. Scanning stops once the cap is full
+/// (or after a bounded number of dropped characters), so a
+/// hand-built megabyte family is never cloned or collected
+/// whole just to be truncated.
+fn sanitize_family(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars().take(4096) {
+        if c.is_control() || is_invisible_name_char(c) {
+            continue;
+        }
+        if out.len() + c.len_utf8() > 256 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Render an entry into a retained [`TextObject`] for a
 /// `width` x `height` document: glyphs are rasterized on a
 /// transparent canvas (clipped to the document, exactly as
@@ -827,28 +882,23 @@ pub fn make_text_object(
     // a hand-built entry cannot create an object its own
     // project file would refuse to load back (or that would
     // change content/family across a save/reload).
-    let mut owned = entry.clone();
-    // Preedit is display-only: it must never reach the
-    // retained object, even if the entry is committed
-    // (click-away) mid-composition.
-    owned.composition = None;
-    owned.candidates = None;
-    owned.size = clamp_text_size(owned.size);
-    owned.text = normalize_entry_text(&owned.text, TEXT_MAX_CHARS);
+    // Build the normalised entry field by field instead of
+    // cloning first: a hand-built entry's text/family may be
+    // unbounded, and the caps must bite before any copy.
+    // Preedit is display-only and never reaches the object.
+    let owned = TextEntry {
+        x: entry.x,
+        y: entry.y,
+        text: normalize_entry_text(&entry.text, TEXT_MAX_CHARS),
+        size: clamp_text_size(entry.size),
+        bold: entry.bold,
+        color: entry.color,
+        family: sanitize_family(&entry.family),
+        composition: None,
+        candidates: None,
+    };
     if owned.text.trim().is_empty() {
         return None;
-    }
-    owned.family = owned
-        .family
-        .chars()
-        .filter(|c| !c.is_control() && !is_format_control(*c))
-        .collect();
-    if owned.family.len() > 256 {
-        let mut end = 256;
-        while end > 0 && !owned.family.is_char_boundary(end) {
-            end -= 1;
-        }
-        owned.family.truncate(end);
     }
     let entry = &owned;
     let mut full = Canvas::new(width, height, 0x0000_0000);
@@ -931,11 +981,7 @@ pub fn entry_from_object(obj: &TextObject) -> TextEntry {
         size: clamp_text_size(obj.size),
         bold: obj.bold,
         color: obj.color,
-        family: obj
-            .family
-            .chars()
-            .filter(|c| !c.is_control() && !is_format_control(*c))
-            .collect(),
+        family: sanitize_family(&obj.family),
         composition: None,
         candidates: None,
     }
