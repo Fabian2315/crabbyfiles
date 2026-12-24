@@ -163,38 +163,129 @@ fn clean_label(label: &str) -> Result<String, String> {
     // and load, so accepting one here would silently change
     // the label across a roundtrip (and spoof audit/ICS
     // renderings meanwhile).
-    if label.chars().any(|c| {
-        matches!(
-            c,
-            '\u{00ad}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061c}'
-                | '\u{06dd}'
-                | '\u{070f}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08e2}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{110bd}'
-                | '\u{110cd}'
-                | '\u{13430}'..='\u{1343f}'
-                | '\u{1bca0}'..='\u{1bca3}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0001}'
-                | '\u{e0020}'..='\u{e007f}'
-        )
-    }) {
+    if label.chars().any(is_format_char) {
         return Err("label must not contain bidi, zero-width, or tag format characters".into());
     }
     if label.chars().count() > MAX_LABEL_CHARS {
         return Err(format!("label too long (cap {MAX_LABEL_CHARS} chars)"));
     }
     Ok(label.to_string())
+}
+
+/// Bidi/zero-width/tag/invisible format characters the
+/// persist sanitiser drops (mirror of persist::clean_label,
+/// including the proof19 blank-rendering and line-separator
+/// additions: Hangul fillers, combining grapheme joiner,
+/// U+2028/U+2029, braille blank).
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// A pre-existing label the store would round-trip
+/// unchanged (persist caps, not the tighter agent cap:
+/// a GUI label over 200 chars is still pausable).
+fn label_persistable(label: &str) -> bool {
+    !label.is_empty()
+        && label.trim() == label
+        && label.chars().count() <= crate::persist::MAX_LABEL_CHARS
+        && !label.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
+/// Timer state the store would save and reload as-is.
+/// Control verbs refuse forged state instead of auditing
+/// success over state every save then refuses (proof 19,
+/// extending the pause/start gates of rounds 17-18).
+fn timer_persistable(t: &CountdownTimer) -> bool {
+    t.id != 0
+        && t.id != u64::MAX
+        && (1..=crate::persist::MAX_TIMER_DURATION_MS).contains(&t.duration_ms)
+        && (1..=999).contains(&t.cycles_total)
+        && t.cycles_done <= t.cycles_total
+        && (t.state == TimerState::Finished || t.cycles_done < t.cycles_total)
+        && label_persistable(&t.label)
+        && match (t.state, t.ends_at_ms()) {
+            (TimerState::Running, Some(end)) => (0..=crate::persist::MAX_UNIX_MS).contains(&end),
+            (TimerState::Running, None) => false,
+            (_, None) => true,
+            (_, Some(_)) => false,
+        }
+        && match t.state {
+            // Paused remaining is the banked value,
+            // independent of `now`.
+            TimerState::Paused => (0..=t.duration_ms).contains(&t.remaining_ms(0)),
+            TimerState::Idle => t.remaining_ms(0) == t.duration_ms,
+            TimerState::Finished => t.remaining_ms(0) == 0,
+            TimerState::Running => true,
+        }
+}
+
+/// Focus state the store would save and reload as-is
+/// (config/counters via the model, plus state/end/credit
+/// agreement mirroring persist::validate_store).
+fn focus_persistable(f: &FocusSession, now_ms: i64) -> bool {
+    if !f.config_and_counters_valid() || f.state == TimerState::Finished {
+        return false;
+    }
+    if !(0..=f.phase_duration_ms()).contains(&f.remaining_ms(now_ms)) {
+        return false;
+    }
+    match (f.state, f.ends_at_ms()) {
+        (TimerState::Running, Some(end)) => {
+            if !(0..=crate::persist::MAX_UNIX_MS).contains(&end) {
+                return false;
+            }
+        }
+        (TimerState::Running, None) => return false,
+        (_, None) => {}
+        (_, Some(_)) => return false,
+    }
+    if f.state == TimerState::Idle {
+        // Idle credit mismatch is remedied by start/skip
+        // (both reset credit to the phase length); only
+        // saving it is poison, which validate_store
+        // refuses (proof 19).
+        return true;
+    }
+    if f.phase_credit_ms() == f.phase_duration_ms() {
+        return true;
+    }
+    let cap = match f.phase {
+        crate::model::FocusPhase::Focus => 240 * 60_000,
+        crate::model::FocusPhase::ShortBreak => 120 * 60_000,
+        crate::model::FocusPhase::LongBreak => 180 * 60_000,
+    };
+    let floor = f.remaining_ms(now_ms).max(f.phase_duration_ms());
+    (floor..=cap).contains(&f.phase_credit_ms())
 }
 
 /// Bounded label rendering for audit details: a pre-existing
@@ -289,12 +380,9 @@ impl AgentApi {
             if !a.is_valid_time() {
                 return Err(format!("alarm {} has an invalid time", a.id));
             }
-            if a.label.is_empty()
-                || a.label.chars().count() > crate::persist::MAX_LABEL_CHARS
-                || a.label.chars().any(|c| c.is_control())
-            {
+            if !label_persistable(&a.label) {
                 return Err(format!(
-                    "alarm {} label is empty, over cap or has controls",
+                    "alarm {} label would not round-trip through the store",
                     a.id
                 ));
             }
@@ -308,18 +396,14 @@ impl AgentApi {
             if t.id == 0 || t.id == u64::MAX || !seen.insert(t.id) {
                 return Err(format!("timer id {} is zero, maximal or duplicated", t.id));
             }
-            if !(1..=crate::persist::MAX_TIMER_DURATION_MS).contains(&t.duration_ms)
-                || !(1..=999).contains(&t.cycles_total)
-                || t.cycles_done > t.cycles_total
-            {
-                return Err(format!("timer {} duration/cycles out of range", t.id));
-            }
-            if t.label.is_empty()
-                || t.label.chars().count() > crate::persist::MAX_LABEL_CHARS
-                || t.label.chars().any(|c| c.is_control())
-            {
+            // Full persistable state, not just duration/
+            // cycles: running-with-no-end, a live timer
+            // with no cycles left, and paused remaining
+            // beyond the duration all passed before and
+            // then refused every save (proof 19).
+            if !timer_persistable(t) {
                 return Err(format!(
-                    "timer {} label is empty, over cap or has controls",
+                    "timer {} is in a state the store would refuse",
                     t.id
                 ));
             }
@@ -2353,8 +2437,11 @@ impl AgentApi {
         // every save refusing (proof 18).
         if self.alarms.iter().any(|a| {
             a.id == id
-                && a.snooze_until_unix
-                    .is_some_and(|u| !(1..=crate::persist::MAX_UNIX_SECS).contains(&u))
+                && a.snooze_until_unix.is_some_and(|u| {
+                    !(1..=crate::persist::MAX_UNIX_SECS).contains(&u)
+                        || !a.enabled
+                        || u > now.saturating_add(8 * 86_400)
+                })
         }) {
             return self.refuse(
                 now,
@@ -2408,6 +2495,24 @@ impl AgentApi {
                 now,
                 "set_alarm_enabled",
                 format!("alarm {id} has an invalid time and can never ring"),
+            );
+        }
+        // Disabling a snoozed alarm minted the
+        // disabled+snoozed state the loader refuses;
+        // enabling one with an unpersistable snooze
+        // preserved it (proof 19). Clear the snooze first.
+        if self.alarms.iter().any(|a| {
+            a.id == id
+                && a.snooze_until_unix.is_some_and(|u| {
+                    !enabled
+                        || !(1..=crate::persist::MAX_UNIX_SECS).contains(&u)
+                        || u > now.saturating_add(8 * 86_400)
+                })
+        }) {
+            return self.refuse(
+                now,
+                "set_alarm_enabled",
+                format!("alarm {id} has a snooze that cannot survive this change; clear it first"),
             );
         }
         match self.alarms.iter_mut().find(|a| a.id == id) {
@@ -2597,6 +2702,15 @@ impl AgentApi {
             Some(t) if t.state == TimerState::Running => {
                 return self.refuse(now, "start_timer", format!("timer {id} is already running"));
             }
+            // Forged cycles/label/id started with an ok
+            // audit into state every save refuses (proof 19).
+            Some(t) if !timer_persistable(t) => {
+                return self.refuse(
+                    now,
+                    "start_timer",
+                    format!("timer {id} is in an inconsistent state; delete it first"),
+                );
+            }
             // The model runs a paused timer for its banked
             // remaining, any other state for the full duration
             // (a finished timer's remaining reads 0). A banked
@@ -2667,6 +2781,17 @@ impl AgentApi {
                     format!("timer {id} cannot be paused before it started"),
                 );
             }
+            // Forged duration/cycles/label banked into
+            // unpersistable paused state (proof 19).
+            Some(t) if !timer_persistable(t) => {
+                return self.refuse(
+                    now,
+                    "pause_timer",
+                    format!(
+                        "timer {id} is in an inconsistent state; refusing to pause forged state"
+                    ),
+                );
+            }
             Some(_) => {}
         }
         let timer = self.timer_mut("pause_timer", id, now)?;
@@ -2687,8 +2812,27 @@ impl AgentApi {
         if self.id_ambiguous(id) {
             return self.refuse_ambiguous("reset_timer", id, now);
         }
-        if !self.timers.iter().any(|t| t.id == id) {
-            return self.refuse(now, "reset_timer", format!("no timer with id {id}"));
+        match self.timers.iter().find(|t| t.id == id) {
+            None => return self.refuse(now, "reset_timer", format!("no timer with id {id}")),
+            // Reset remedies state, not an invalid
+            // duration/cycles/label: it audited "-> Idle"
+            // over a timer that stayed unstartable and
+            // unsavable (proof 19).
+            Some(t)
+                if t.id == 0
+                    || t.id == u64::MAX
+                    || !(1..=crate::persist::MAX_TIMER_DURATION_MS).contains(&t.duration_ms)
+                    || !(1..=999).contains(&t.cycles_total)
+                    || t.cycles_done > t.cycles_total
+                    || !label_persistable(&t.label) =>
+            {
+                return self.refuse(
+                    now,
+                    "reset_timer",
+                    format!("timer {id} is in an inconsistent state; delete it first"),
+                );
+            }
+            Some(_) => {}
         }
         let timer = self.timer_mut("reset_timer", id, now)?;
         let before = timer.state;
@@ -2735,15 +2879,10 @@ impl AgentApi {
         if self.focus.state == TimerState::Running {
             return self.refuse(now, "start_focus", "focus phase is already running".into());
         }
-        // Forged phase lengths/counters would start a
-        // session persistence refuses to save, while the
-        // verb audited success (proof 17).
-        if !(1..=240).contains(&self.focus.focus_minutes)
-            || !(1..=120).contains(&self.focus.short_break_minutes)
-            || !(1..=180).contains(&self.focus.long_break_minutes)
-            || !(1..=12).contains(&self.focus.cycles_before_long)
-            || self.focus.completed_in_set >= self.focus.cycles_before_long
-        {
+        // Forged phase lengths/counters/totals would start
+        // a session persistence refuses to save, while the
+        // verb audited success (proofs 17, 19).
+        if !focus_persistable(&self.focus, now_ms) {
             return self.refuse(
                 now,
                 "start_focus",
@@ -2804,6 +2943,15 @@ impl AgentApi {
                 "focus phase cannot be paused before it started".into(),
             );
         }
+        // Forged config/counters banked ~7 days (the
+        // phase-duration clamp) as fact (proof 19).
+        if !focus_persistable(&self.focus, now_ms) {
+            return self.refuse(
+                now,
+                "pause_focus",
+                "focus session is in an inconsistent state; refusing to pause forged state".into(),
+            );
+        }
         self.focus.pause(now_ms);
         let remaining = self.focus.remaining_ms(now_ms);
         self.log(
@@ -2821,6 +2969,16 @@ impl AgentApi {
 
     pub fn reset_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("reset_focus", confirmed, now)?;
+        // Reset remedies state, not forged config/totals:
+        // it audited "fresh set" over a session start_focus
+        // then refused (proof 19).
+        if !self.focus.config_and_counters_valid() {
+            return self.refuse(
+                now,
+                "reset_focus",
+                "focus configuration is out of range; reconfigure it first".into(),
+            );
+        }
         let before = (
             self.focus.phase,
             self.focus.state,
@@ -2979,6 +3137,16 @@ impl AgentApi {
                 "offset_min is outside -12:00..=+14:00".into(),
             );
         }
+        // Forged counters were rewritten by the skip with
+        // an ok audit (proof 19).
+        let now_ms = now.saturating_mul(1000);
+        if !focus_persistable(&self.focus, now_ms) {
+            return self.refuse(
+                now,
+                "skip_focus",
+                "focus session is in an inconsistent state; refusing to skip forged state".into(),
+            );
+        }
         let before = self.focus.phase;
         // Clamp to the persistable day-stamp range: an
         // extreme `now` must not poison today_stamp into a
@@ -3131,6 +3299,21 @@ impl AgentApi {
                 now,
                 "start_stopwatch",
                 "stopwatch accumulated time is out of range; reset it first".into(),
+            );
+        }
+        // Laps ahead of the banked elapsed trapped the
+        // stopwatch: pause/lap then refused "before its
+        // last lap" after an ok start audit (proof 19).
+        if self
+            .stopwatch
+            .laps
+            .last()
+            .is_some_and(|lap| lap.total_ms > self.stopwatch.accumulated_ms())
+        {
+            return self.refuse(
+                now,
+                "start_stopwatch",
+                "stopwatch laps are ahead of its elapsed time; reset it first".into(),
             );
         }
         self.stopwatch.start(now_ms);
