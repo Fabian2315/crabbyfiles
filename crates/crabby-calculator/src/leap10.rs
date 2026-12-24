@@ -2970,10 +2970,19 @@ pub fn apr_with_fees(
             payment * (-(-(months as f64) * monthly.ln_1p()).exp_m1()) / monthly
         }
     };
-    // PV decreases in the rate; bracket and bisect.
-    let (mut lo, mut hi) = (0.0f64, 1.0f64); // monthly rate up to 100%
-    if pv(hi) > proceeds {
-        return None;
+    // PV decreases in the rate; bracket and bisect. The
+    // bracket doubles past 100%/month: fees close to the
+    // principal imply APRs in the tens of thousands of
+    // percent, which the old fixed cap refused (proof20).
+    // pv(hi) ~ payment/hi there, so doubling terminates
+    // unless the APR itself overflows f64 (then refuse).
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    while pv(hi) > proceeds {
+        lo = hi;
+        if hi > f64::MAX / 2.0 {
+            return None;
+        }
+        hi *= 2.0;
     }
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);

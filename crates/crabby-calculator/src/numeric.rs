@@ -3325,15 +3325,83 @@ pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
     if let Some(i) = xs.iter().position(|&node| node == x) {
         return Some(ys[i]);
     }
-    let weights = barycentric_weights(xs)?;
-    let (mut num, mut den) = (0.0, 0.0);
+    // Terms accumulated in BigFloat, not via the
+    // common-scaled f64 weights: a weight more than ~1074
+    // binades below the largest flushed to 0 there and
+    // dropped its node from the interpolant (clustered
+    // nodes at 0, 5e-324, 1 read 0 at x = 1/2 for y = x^2
+    // instead of 1/4, proof20). ScaledFloat terms are not
+    // enough either: the cluster terms cancel ~1078 bits
+    // against each other, so the working precision is set
+    // from the term exponent spread. Spreads past the
+    // BigFloat cap refuse rather than guess.
+    let mut scaled_terms: Vec<ScaledFloat> = Vec::with_capacity(xs.len());
     for i in 0..xs.len() {
-        let term = weights[i] / (x - xs[i]);
-        num += term * ys[i];
-        den += term;
+        let mut prod = ScaledFloat::from_f64(1.0);
+        for j in 0..xs.len() {
+            if i != j {
+                prod = prod.mul(ScaledFloat::from_f64(xs[i]).sub(ScaledFloat::from_f64(xs[j])));
+            }
+        }
+        if prod.is_zero() {
+            return None;
+        }
+        scaled_terms.push(
+            ScaledFloat::from_f64(1.0)
+                .div(prod)
+                .div(ScaledFloat::from_f64(x).sub(ScaledFloat::from_f64(xs[i]))),
+        );
     }
-    let value = num / den;
-    value.is_finite().then_some(value)
+    let exps: Vec<i64> = scaled_terms
+        .iter()
+        .filter(|t| !t.is_zero())
+        .map(|t| t.exponent())
+        .collect();
+    let spread = exps.iter().max().unwrap_or(&0) - exps.iter().min().unwrap_or(&0);
+    if spread <= 1024 {
+        // No term flushes under a common f64 scaling: the
+        // ordinary f64 weight path is accurate here and
+        // O(n^2) cheap (the BigFloat path at the 1000-node
+        // cap took over a minute in debug).
+        let weights = barycentric_weights(xs)?;
+        let (mut num, mut den) = (0.0, 0.0);
+        for i in 0..xs.len() {
+            let term = weights[i] / (x - xs[i]);
+            num += term * ys[i];
+            den += term;
+        }
+        let value = num / den;
+        return value.is_finite().then_some(value);
+    }
+    if spread > 1888 {
+        return None;
+    }
+    let prec = (spread + 160).clamp(160, 2048) as usize;
+    use crate::leap14::BigFloat;
+    let mut num = BigFloat::zero(prec)?;
+    let mut den = BigFloat::zero(prec)?;
+    for i in 0..xs.len() {
+        let mut prod = BigFloat::one(prec)?;
+        for j in 0..xs.len() {
+            if i != j {
+                prod = prod.mul(
+                    &BigFloat::from_f64(xs[i], prec)?.sub(&BigFloat::from_f64(xs[j], prec)?)?,
+                )?;
+            }
+        }
+        if prod.is_zero() {
+            return None;
+        }
+        let term = BigFloat::one(prec)?
+            .div(&prod)?
+            .div(&BigFloat::from_f64(x, prec)?.sub(&BigFloat::from_f64(xs[i], prec)?)?)?;
+        num = num.add(&term.mul(&BigFloat::from_f64(ys[i], prec)?)?)?;
+        den = den.add(&term)?;
+    }
+    if den.is_zero() {
+        return None;
+    }
+    num.div(&den)?.to_f64()
 }
 
 /// Natural cubic spline (zero second derivative at the

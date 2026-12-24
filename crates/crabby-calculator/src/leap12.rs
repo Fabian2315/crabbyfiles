@@ -2919,20 +2919,21 @@ pub fn ewma_volatility(returns: &[f64], lambda: f64) -> Option<Vec<f64>> {
     if !lambda.is_finite() || lambda <= 0.0 || lambda >= 1.0 {
         return None;
     }
-    // Variance recursion in units of the largest return:
-    // squared returns over/underflowed at extreme scales
-    // although the volatility path is representable.
-    let scale = returns.iter().fold(0.0f64, |m, r| m.max(r.abs()));
-    if scale == 0.0 {
-        return Some(vec![0.0; returns.len()]);
-    }
-    let first = returns[0] / scale;
-    let mut variance = first * first;
+    // Variance recursion in ScaledFloat: scaling by the
+    // global max return flushed an early tiny return's
+    // seeded variance to 0 when a huge return came later,
+    // zeroing the early volatility path (proof20); raw
+    // squares over/underflow at extreme scales.
+    use crate::numeric::ScaledFloat;
+    let first = ScaledFloat::from_f64(returns[0]);
+    let mut variance = first.mul(first);
     let mut out = Vec::with_capacity(returns.len());
     for &r in returns {
-        out.push(fin(variance.sqrt() * scale)?);
-        let scaled = r / scale;
-        variance = lambda * variance + (1.0 - lambda) * scaled * scaled;
+        out.push(variance.sqrt().to_f64()?);
+        let scaled = ScaledFloat::from_f64(r);
+        variance = variance
+            .mul_f64(lambda)
+            .add(scaled.mul(scaled).mul_f64(1.0 - lambda));
         if !variance.is_finite() {
             return None;
         }

@@ -238,18 +238,39 @@ pub fn legendre_p_and_deriv(n: usize, x: f64) -> Option<(f64, f64)> {
     if n == 0 {
         return Some((1.0, 0.0));
     }
-    let pn = legendre_p(n, x)?;
     let nf = n as f64;
-    let deriv = if x == 1.0 {
-        nf * (nf + 1.0) / 2.0
-    } else if x == -1.0 {
+    if x == 1.0 {
+        return Some((1.0, nf * (nf + 1.0) / 2.0));
+    }
+    if x == -1.0 {
+        let pn = if n % 2 == 0 { 1.0 } else { -1.0 };
         let s = if n % 2 == 0 { -1.0 } else { 1.0 };
-        s * nf * (nf + 1.0) / 2.0
-    } else {
-        let pm1 = legendre_p(n - 1, x)?;
-        nf * (pm1 - x * pn) / (1.0 - x * x)
-    };
-    (fin(pn) && fin(deriv)).then_some((pn, deriv))
+        return Some((pn, s * nf * (nf + 1.0) / 2.0));
+    }
+    // Coupled recurrence for (P_k, P_k'): differentiating
+    // k P_k = (2k-1) x P_{k-1} - (k-1) P_{k-2} gives
+    // k P_k' = (2k-1)(P_{k-1} + x P_{k-1}') - (k-1) P_{k-2}'.
+    // The closed form n(P_{n-1} - x P_n)/(1 - x^2) cancelled
+    // in both factors near x = +-1 (P10' at 1-1e-12 read
+    // 54.9972 for 55.0, proof20).
+    let (mut p0, mut d0) = (1.0, 0.0);
+    let (mut p1, mut d1) = (x, 1.0);
+    if n == 1 {
+        return Some((p1, d1));
+    }
+    for k in 2..=n {
+        let k = k as f64;
+        let p = ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k;
+        let d = ((2.0 * k - 1.0) * (p1 + x * d1) - (k - 1.0) * d0) / k;
+        if !fin(p) || !fin(d) {
+            return None;
+        }
+        p0 = p1;
+        d0 = d1;
+        p1 = p;
+        d1 = d;
+    }
+    (fin(p1) && fin(d1)).then_some((p1, d1))
 }
 
 /// Associated Legendre function `P_l^m(x)` including the
@@ -437,18 +458,26 @@ pub fn jacobi_p(n: usize, alpha: f64, beta: f64, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(1.0);
     }
+    // Shifted variables u = alpha+1, v = beta+1 (exact by
+    // Sterbenz when alpha, beta are near -1, where they are
+    // tiny): forming alpha+beta, k+alpha-1 etc. directly
+    // rounded the small quantities alpha+1, beta+1 and
+    // alpha+beta+2 away (proof20). With s2 = u+v =
+    // alpha+beta+2 every recurrence coefficient is a sum of
+    // a non-negative integer and u, v or s2.
+    let (u, v) = (alpha + 1.0, beta + 1.0);
+    let s2 = u + v;
     let mut p0 = 1.0;
-    let mut p1 = 0.5 * ((alpha - beta) + (alpha + beta + 2.0) * x);
+    let mut p1 = 0.5 * ((u - v) + s2 * x);
     if n == 1 {
         return fin(p1).then_some(p1);
     }
     for k in 2..=n {
         let k = k as f64;
-        let s = alpha + beta;
-        let a1 = 2.0 * k * (k + s) * (2.0 * k + s - 2.0);
-        let a2 = (2.0 * k + s - 1.0) * (alpha * alpha - beta * beta);
-        let a3 = (2.0 * k + s - 2.0) * (2.0 * k + s - 1.0) * (2.0 * k + s);
-        let a4 = 2.0 * (k + alpha - 1.0) * (k + beta - 1.0) * (2.0 * k + s);
+        let a1 = 2.0 * k * (k - 2.0 + s2) * (2.0 * k - 4.0 + s2);
+        let a2 = (2.0 * k - 3.0 + s2) * (u - v) * (s2 - 2.0);
+        let a3 = (2.0 * k - 4.0 + s2) * (2.0 * k - 3.0 + s2) * (2.0 * k - 2.0 + s2);
+        let a4 = 2.0 * (k - 2.0 + u) * (k - 2.0 + v) * (2.0 * k - 2.0 + s2);
         if a1 == 0.0 {
             return None;
         }
@@ -3655,8 +3684,19 @@ pub fn barker_solve(m: f64) -> Option<f64> {
         let u = am.cbrt() * (1.5 + (2.25 + 1.0 / (am * am)).sqrt()).cbrt();
         (u - 1.0 / u).copysign(m)
     } else {
-        let disc = (2.25 * m * m + 1.0).sqrt();
-        (1.5 * m + disc).cbrt() + (1.5 * m - disc).cbrt()
+        // Newton from s = m: the Cardano cube roots are ~+-1
+        // and cancel to s ~ m, losing ~log10(1/|m|) digits
+        // (m = 1e-12 read 0.25% low, proof20). f(s) =
+        // (s - m) + s^3/3 keeps the small residual exact.
+        let mut s = m;
+        for _ in 0..50 {
+            let step = ((s - m) + s * s * s / 3.0) / (1.0 + s * s);
+            s -= step;
+            if step.abs() <= f64::EPSILON * s.abs() {
+                break;
+            }
+        }
+        s
     };
     fin(s).then_some(s)
 }
@@ -3746,9 +3786,14 @@ pub fn vis_viva(mu: f64, r: f64, semi_major_axis: f64) -> Option<f64> {
         return Some(0.0);
     }
     use crate::numeric::ScaledFloat;
-    let term = ScaledFloat::from_f64(2.0)
-        .div_f64(r)
-        .sub(ScaledFloat::from_f64(1.0).div_f64(semi_major_axis));
+    // 2/r - 1/a = (2a - r)/(r a): the difference form
+    // cancelled as r -> 2a (apoapsis), where 2a - r is exact
+    // by Sterbenz in scaled arithmetic (proof20). The
+    // factored form is also exact-signed for a < 0.
+    let term = ScaledFloat::from_f64(semi_major_axis)
+        .mul_f64(2.0)
+        .sub(ScaledFloat::from_f64(r))
+        .div(ScaledFloat::from_f64(r).mul(ScaledFloat::from_f64(semi_major_axis)));
     ScaledFloat::from_f64(mu).mul(term).sqrt().to_f64()
 }
 
