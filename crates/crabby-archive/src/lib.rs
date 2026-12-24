@@ -12430,6 +12430,59 @@ mod chunk4_lib_tests {
         }
     }
 
+    // The output path may come from the environment. Never delete or reuse
+    // an existing path, even an empty directory or a symlink. Creating just
+    // the final component also requires the caller to choose an existing parent.
+    fn create_interop_output_dir(out_dir: &Path) -> std::io::Result<()> {
+        fs::create_dir(out_dir)
+    }
+
+    #[test]
+    fn interop_output_dir_refuses_existing_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-interop-825-existing-{}",
+            std::process::id()
+        ));
+        create_interop_output_dir(&root).unwrap();
+        let directory = root.join("fixtures");
+        create_interop_output_dir(&directory).unwrap();
+        assert!(create_interop_output_dir(&directory).is_err());
+        let sentinel = directory.join("keep.txt");
+        fs::write(&sentinel, b"keep me").unwrap();
+        assert!(create_interop_output_dir(&directory).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep me");
+        let regular_file = root.join("regular-file");
+        fs::write(&regular_file, b"keep file").unwrap();
+        assert!(create_interop_output_dir(&regular_file).is_err());
+        assert_eq!(fs::read(&regular_file).unwrap(), b"keep file");
+        assert!(create_interop_output_dir(&root.join("missing/child")).is_err());
+        assert!(!root.join("missing").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interop_output_dir_refuses_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-interop-825-symlink-{}", std::process::id()));
+        create_interop_output_dir(&root).unwrap();
+        let target = root.join("target");
+        create_interop_output_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep target").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(create_interop_output_dir(&link).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep target");
+        let missing = root.join("missing");
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(create_interop_output_dir(&dangling).is_err());
+        assert_eq!(fs::read_link(&dangling).unwrap(), missing);
+        assert!(!missing.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     #[ignore = "emits tar.bz2/bz2/7z fixtures for external third-party extractor verification (#825)"]
     fn emit_interop_fixtures_tar_bz2_and_7z() {
@@ -12450,7 +12503,12 @@ mod chunk4_lib_tests {
         let out_dir = std::env::var_os("CRABBY_INTEROP_OUT_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("crabby-interop-825"));
-        let _ = fs::remove_dir_all(&out_dir);
+        create_interop_output_dir(&out_dir).unwrap_or_else(|err| {
+            panic!(
+                "cannot create fixture output directory {}: {err}; choose a new path with an existing parent",
+                out_dir.display()
+            )
+        });
         fs::create_dir_all(out_dir.join("expected/empty_dir")).unwrap();
         fs::create_dir_all(out_dir.join("expected/docs")).unwrap();
         fs::create_dir_all(out_dir.join("expected/bin")).unwrap();
@@ -12461,10 +12519,16 @@ mod chunk4_lib_tests {
             .to_vec();
         let big_name = "bin/seeded-1m.bin";
         let big_data = seeded_bytes(1_048_576, 0xc8ab_b782_5000_0001);
+        // The seeded random file is intentionally hard to compress. Add a
+        // repeated payload so the Normal 7z writer exercises real LZMA rather
+        // than legitimately falling back to Copy for incompressible bytes.
+        let repeat_name = "bin/repeated.bin";
+        let repeat_data = b"Crabby archive repeated payload\n".repeat(8192);
         let mtime = Some(1_700_000_000);
 
         fs::write(out_dir.join("expected").join(unicode_name), &unicode_data).unwrap();
         fs::write(out_dir.join("expected").join(big_name), &big_data).unwrap();
+        fs::write(out_dir.join("expected").join(repeat_name), &repeat_data).unwrap();
 
         let items = vec![
             CreateItem {
@@ -12482,6 +12546,12 @@ mod chunk4_lib_tests {
             CreateItem {
                 archive_name: big_name.into(),
                 data: big_data.clone(),
+                is_dir: false,
+                modified_unix: mtime,
+            },
+            CreateItem {
+                archive_name: repeat_name.into(),
+                data: repeat_data,
                 is_dir: false,
                 modified_unix: mtime,
             },
@@ -12512,6 +12582,18 @@ mod chunk4_lib_tests {
             let archive = create_archive(CreateSpec { format, level }, &items).unwrap();
             let doc = ArchiveDoc::open_bytes(file_name.into(), archive.clone()).unwrap();
             assert!(doc.test_integrity().is_clean(), "{file_name}");
+            if format == CreateFormat::SevenZip {
+                // The external verifier checks the same intended method with
+                // 7-Zip; keep accidental Copy fallback visible here as well.
+                let expected_method = if level == CompressionLevel::Store {
+                    "Copy"
+                } else {
+                    "LZMA"
+                };
+                for entry in doc.entries.iter().filter(|entry| !entry.is_dir) {
+                    assert_eq!(entry.method, expected_method, "{file_name}: {}", entry.name);
+                }
+            }
             fs::write(out_dir.join(file_name), &archive).unwrap();
         }
 

@@ -77,6 +77,21 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Archive bzip2/7z outbound interoperability (2026-12-24)
+
+- Closed the remaining verification gap in [#825](https://github.com/crabbyfiles/crabbyfiles/issues/825):
+  7-Zip 25.01 (Linux x64) independently tested and extracted the
+  Copy and actual LZMA:21 7z fixtures. Python 3.12.16 `tarfile`/`bz2`
+  extracted both tar.bz2 levels and the single raw bz2 stream. Each
+  archive tree exactly matched all three files and three directories
+  (including the empty directory and Unicode name); the 1 MiB seeded
+  binary and 256 KiB repeated binary matched byte-for-byte. Two fresh
+  emissions yielded identical archive bytes. The emitter refuses
+  existing destinations (including symlinks) rather than deleting them.
+  This is unencrypted outbound fixture evidence, not a change to the
+  writers or extraction policy. RAR, ar, cpio and ISO remain read-only;
+  other unoffered writer formats are not simulated.
+
 ## Paint fractional-scale screenshots (2026-12-24)
 
 - Captured the demo artwork in Light, Dark and Glass at 125% and 150%

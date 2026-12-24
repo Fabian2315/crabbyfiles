@@ -55,6 +55,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   deterministic 1 MiB binary) for external extraction verification of
   Crabby-written `tar.bz2`, raw `.bz2`, and `7z` (Copy/LZMA) archives
   ([#825](https://github.com/crabbyfiles/crabbyfiles/issues/825)).
+- Follow-up (2026-12-24): the fixture emitter now refuses existing
+  output paths instead of recursively deleting them. A repeated payload
+  prevents the Normal 7z fixture from silently falling back to Copy;
+  7-Zip 25.01 independently tested and extracted actual Copy and LZMA
+  archives, and Python 3.12.16 extracted both tar.bz2 levels and raw bz2
+  with exact names and byte contents. No writer behavior changed.
 
 ### PDF: outline/bookmark hostile-case tests (2026-12-23)
 
