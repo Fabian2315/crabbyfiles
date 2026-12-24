@@ -2128,7 +2128,14 @@ pub fn dft_power18(values: &[f64], dt: f64) -> Option<Vec<(f64, f64)>> {
             re += (v - mean) * a.cos();
             im -= (v - mean) * a.sin();
         }
-        out.push((bin as f64 / (n as f64 * dt), (re * re + im * im) / n as f64));
+        let freq = bin as f64 / (n as f64 * dt);
+        let power = (re * re + im * im) / n as f64;
+        // A minimum-positive dt overflowed every bin
+        // frequency to +inf (proof 24).
+        if !freq.is_finite() || !power.is_finite() {
+            return None;
+        }
+        out.push((freq, power));
     }
     Some(out)
 }
@@ -2848,6 +2855,83 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
     })
 }
 
+/// Whether a (public-field) PERT result could have come
+/// from [`pert_analyse18`]: scalar bounds from the task
+/// caps (at most [`MAX_PERT_TASKS18`] tasks of at most
+/// 1e9 each), `std_dev` consistent with `variance`, and a
+/// schedule / critical path that agree with each other
+/// and with the headline duration. A scalar-only result
+/// (empty schedule and path, the established proof12
+/// fixture shape) is accepted on its scalars alone; a
+/// forged fit is refused rather than repaired (proof 24).
+fn valid_pert_result18(result: &PertResult18) -> bool {
+    let max_duration = MAX_PERT_TASKS18 as f64 * 1e9;
+    let max_task_variance = (1e9 / 6.0) * (1e9 / 6.0);
+    let max_variance = MAX_PERT_TASKS18 as f64 * max_task_variance;
+    if !finite_in18(result.expected_duration, 0.0, max_duration)
+        || !finite_in18(result.variance, 0.0, max_variance)
+        || !finite_in18(result.std_dev, 0.0, max_variance.sqrt())
+        || (result.std_dev * result.std_dev - result.variance).abs()
+            > 1e-9 * result.variance.max(1.0)
+        || result.schedule.len() > MAX_PERT_TASKS18
+        || result.critical_path.len() > MAX_PERT_TASKS18
+    {
+        return false;
+    }
+    let mut path_ids: Vec<u32> = result.critical_path.clone();
+    path_ids.sort_unstable();
+    if path_ids.windows(2).any(|w| w[0] == w[1]) {
+        return false;
+    }
+    if result.schedule.is_empty() {
+        return result.critical_path.is_empty();
+    }
+    if result.critical_path.is_empty() {
+        return false;
+    }
+    let tol = 1e-6 * result.expected_duration.max(1.0);
+    let mut schedule_ids: Vec<u32> = result.schedule.iter().map(|s| s.id).collect();
+    schedule_ids.sort_unstable();
+    if schedule_ids.windows(2).any(|w| w[0] == w[1]) {
+        return false;
+    }
+    let mut max_finish = 0.0f64;
+    let mut path_variance = 0.0f64;
+    for entry in &result.schedule {
+        if !finite_in18(entry.expected, 0.0, 1e9)
+            || !finite_in18(entry.variance, 0.0, max_task_variance)
+            || !finite_in18(entry.earliest_start, 0.0, max_duration)
+            || !finite_in18(entry.earliest_finish, 0.0, max_duration)
+            || !finite_in18(entry.latest_start, 0.0, max_duration)
+            || !finite_in18(entry.latest_finish, 0.0, max_duration)
+            || !finite_in18(entry.slack, -max_duration, max_duration)
+            || entry.earliest_finish < entry.earliest_start
+            || entry.latest_finish < entry.latest_start
+            || (entry.earliest_finish - entry.earliest_start - entry.expected).abs() > tol
+            || (entry.latest_finish - entry.latest_start - entry.expected).abs() > tol
+            || (entry.slack - (entry.latest_start - entry.earliest_start)).abs() > tol
+        {
+            return false;
+        }
+        max_finish = max_finish.max(entry.earliest_finish);
+        if result.critical_path.contains(&entry.id) {
+            if !entry.critical {
+                return false;
+            }
+            path_variance += entry.variance;
+        }
+    }
+    // Every critical-path id is a scheduled critical task,
+    // the headline duration is the latest earliest finish,
+    // and the headline variance is the path variance sum.
+    result
+        .critical_path
+        .iter()
+        .all(|id| schedule_ids.binary_search(id).is_ok())
+        && (max_finish - result.expected_duration).abs() <= tol
+        && (path_variance - result.variance).abs() <= 1e-6 * result.variance.max(1.0)
+}
+
 /// Standard normal CDF via the Abramowitz-Stegun erf
 /// approximation (accurate to ~1e-7).
 pub fn normal_cdf18(z: f64) -> Option<f64> {
@@ -2869,11 +2953,7 @@ pub fn normal_cdf18(z: f64) -> Option<f64> {
 /// Probability the project finishes by `deadline` under
 /// the PERT normal approximation.
 pub fn pert_completion_prob18(result: &PertResult18, deadline: f64) -> Option<f64> {
-    if !finite_in18(deadline, -1e12, 1e12)
-        || !result.expected_duration.is_finite()
-        || !result.std_dev.is_finite()
-        || result.std_dev < 0.0
-    {
+    if !finite_in18(deadline, -1e12, 1e12) || !valid_pert_result18(result) {
         return None;
     }
     if result.std_dev == 0.0 {
@@ -2898,8 +2978,13 @@ pub fn pert_completion_prob18(result: &PertResult18, deadline: f64) -> Option<f6
 /// Deadline achieving a target completion probability
 /// (bisection on [`pert_completion_prob18`]).
 pub fn pert_deadline_for_prob18(result: &PertResult18, prob: f64) -> Option<f64> {
-    if !finite_in18(prob, 1e-9, 1.0 - 1e-9) || result.std_dev <= 0.0 {
+    if !finite_in18(prob, 1e-9, 1.0 - 1e-9) || !valid_pert_result18(result) {
         return None;
+    }
+    if result.std_dev == 0.0 {
+        // Deterministic project: every probability deadline
+        // is the expected duration itself (proof 24).
+        return Some(result.expected_duration);
     }
     let mut lo = result.expected_duration - 12.0 * result.std_dev;
     let mut hi = result.expected_duration + 12.0 * result.std_dev;
