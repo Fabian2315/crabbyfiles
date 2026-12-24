@@ -2561,7 +2561,12 @@ fn gp_kernel_scaled(
                 return Some(ScaledFloat::zero());
             }
             let spread = exponents.iter().max().unwrap() - exponents.iter().min().unwrap();
-            let prec = (spread + 192).clamp(192, 2048) as usize;
+            // Precision must also cover signal_sd^2
+            // amplification of the absolute dot error: at
+            // signal_sd = 1e29 an exactly-zero dot read
+            // kernel ~6.37 from 193-bit rounding (proof24).
+            let signal_bits = 2 * ScaledFloat::from_f64(signal_sd).exponent().abs();
+            let prec = (spread + signal_bits + 192).clamp(192, 2048) as usize;
             let mut dot = BigFloat::zero(prec)?;
             for k in 0..x.len() {
                 if x[k] == 0.0 || y[k] == 0.0 {
@@ -2578,12 +2583,19 @@ fn gp_kernel_scaled(
             if dot.is_zero() {
                 return Some(ScaledFloat::zero());
             }
+            // Exact scaled value signal_sd^2 * dot, bypassing
+            // the log-form assembly below: its exp/ln
+            // rounding (~1e-16 relative) left predict's
+            // variance k_self - quad as 1e384 of dust at
+            // k_self = 1e400 instead of cancelling (proof24).
             let (mantissa, exponent) = dot.frexp_pair();
-            (
-                mantissa.signum(),
-                mantissa.abs().ln() + exponent as f64 * std::f64::consts::LN_2,
-                dot.to_f64(),
-            )
+            let sd = ScaledFloat::from_f64(signal_sd);
+            return Some(
+                ScaledFloat::from_f64(mantissa)
+                    .shifted(exponent as i64)
+                    .mul(sd)
+                    .mul(sd),
+            );
         }
         GpKernel::RationalQuadratic { alpha } => {
             // log factor = -alpha ln1p(r2/(2 alpha)), formed
@@ -2649,26 +2661,53 @@ fn gp_kernel_scaled(
 /// quotient), exact at represented inputs however large
 /// `x - y` or small `period` (proof23).
 fn gp_periodic_sin(x: f64, y: f64, period: f64) -> Option<f64> {
-    use crate::leap14::{BigFloat, FloatRounding};
-    use crate::numeric::ScaledFloat;
+    // Exact rational phase reduction: x, y, period are
+    // dyadic rationals, so frac((x-y)/period) is a ratio of
+    // integers computed exactly with BigInt. The BigFloat
+    // reduction needed int_bits + 240 precision, past the
+    // 2048-bit cap for subnormal periods: frac resolved to
+    // 2^-2 (kernel exp(-1) for exp(-1.5)) or refused
+    // outright (proof24).
+    use crate::leap12::BigInt;
     if x == y {
         return Some(0.0);
     }
-    let dx_exp = ScaledFloat::from_f64(x)
-        .sub(ScaledFloat::from_f64(y))
-        .exponent();
-    let t_exp = dx_exp - ScaledFloat::from_f64(period).exponent();
-    let prec = (t_exp.abs() + 240).clamp(320, 2048) as usize;
-    let t = BigFloat::from_f64(x, prec)?
-        .sub(&BigFloat::from_f64(y, prec)?)?
-        .div(&BigFloat::from_f64(period, prec)?)?;
-    let int_bits = t.exponent() + t.precision() as i32;
-    let trunc = if int_bits < 8 {
-        BigFloat::from_f64(t.to_f64()?.trunc(), prec)?
+    // Decompose v = m * 2^e exactly, m a signed 53-bit int.
+    fn decompose(v: f64) -> (i64, i64) {
+        let bits = v.to_bits();
+        let sign = if bits >> 63 == 1 { -1i64 } else { 1 };
+        let exp = ((bits >> 52) & 0x7ff) as i64;
+        let frac = (bits & ((1u64 << 52) - 1)) as i64;
+        if exp == 0 {
+            (sign * frac, -1074)
+        } else {
+            (sign * (frac + (1i64 << 52)), exp - 1075)
+        }
+    }
+    let (mx, ex) = decompose(x);
+    let (my, ey) = decompose(y);
+    let (mp, ep) = decompose(period);
+    if mp == 0 {
+        return None;
+    }
+    // Zero mantissas carry a dummy exponent; ignore them
+    // so shifts stay bounded by the actual operands.
+    let ex = if mx == 0 { ey } else { ex };
+    let ey = if my == 0 { ex } else { ey };
+    let emin = ex.min(ey);
+    let dx_num = BigInt::from_i64(mx)
+        .shl((ex - emin) as usize)?
+        .sub(&BigInt::from_i64(my).shl((ey - emin) as usize)?)?;
+    // t = dx_num * 2^emin / (mp * 2^ep)
+    let (num, den) = if emin >= ep {
+        (dx_num.shl((emin - ep) as usize)?, BigInt::from_i64(mp))
     } else {
-        t.round_to(int_bits as usize, FloatRounding::TowardZero)?
+        (dx_num, BigInt::from_i64(mp).shl((ep - emin) as usize)?)
     };
-    let frac = t.sub(&trunc)?.to_f64()?;
+    let (_, rem) = num.divmod(&den)?;
+    // frac = rem/den in (-1, 1), to ~64 bits.
+    let scaled = rem.shl(64)?.divmod(&den)?.0;
+    let frac = scaled.to_f64_approx()? / 18446744073709551616.0; // 2^64
     Some((std::f64::consts::PI * frac).sin())
 }
 
@@ -2785,7 +2824,20 @@ impl GaussianProcess {
         // against (y - mean) / s; outputs rescale in
         // scaled arithmetic at the boundary.
         use crate::numeric::ScaledFloat;
-        let norm_exp = ScaledFloat::from_f64(hyper.signal_sd.max(hyper.noise_sd)).exponent();
+        let mut norm_exp = ScaledFloat::from_f64(hyper.signal_sd.max(hyper.noise_sd)).exponent();
+        // The kernel diagonal can dwarf signal_sd^2 (Linear
+        // kernel at x = 1e200: diagonal 1e400 with
+        // signal_sd = 1), refusing ordinary fits whose
+        // normalised problem is trivial (proof24). Every
+        // kernel here satisfies |k_ij| <= sqrt(k_ii k_jj),
+        // so normalising by the largest diagonal covers
+        // the whole matrix.
+        for xi in xs {
+            let diag = gp_kernel_scaled(hyper.kernel, &scales, hyper.signal_sd, xi, xi)?;
+            if !diag.is_zero() {
+                norm_exp = norm_exp.max((diag.exponent() + 1).div_euclid(2));
+            }
+        }
         let signal_norm = ScaledFloat::from_f64(hyper.signal_sd)
             .shifted(-norm_exp)
             .to_f64()
@@ -2809,11 +2861,8 @@ impl GaussianProcess {
         // Jitter base: the signal variance in normalised
         // units, or the noise variance when the signal is
         // negligible beside it (signal_var underflowed).
-        let jitter_base = if signal_var > 0.0 {
-            signal_var
-        } else {
-            noise_var
-        };
+        let diag_max = (0..n).fold(0.0f64, |acc, i| acc.max(k[i][i].abs()));
+        let jitter_base = signal_var.max(noise_var).max(diag_max);
         if jitter_base == 0.0 {
             return None;
         }
@@ -2986,9 +3035,21 @@ impl GaussianProcess {
         };
         let v = forward_solve(&self.chol, &k_star_norm);
         let direct_var = || {
-            let quad: f64 = v.iter().map(|t| t * t).sum();
-            let var = k_self.sub(ScaledFloat::from_f64(quad).shifted(2 * self.norm_exp));
-            if var.is_negative() {
+            // Quad in scaled arithmetic: v = 1e200 squared
+            // overflowed f64 to inf, which ScaledFloat then
+            // dropped, refusing a representable (mean, 0)
+            // tuple (proof24). A direct variance below
+            // 2^-44 of k_self is cancellation dust the
+            // direct form cannot resolve (exact training
+            // points use the identity below); clamp it to
+            // zero rather than reporting dust that may
+            // overflow f64 at huge k_self.
+            let quad = v.iter().fold(ScaledFloat::zero(), |acc, t| {
+                acc.add(ScaledFloat::from_f64(*t).mul(ScaledFloat::from_f64(*t)))
+            });
+            let var = k_self.sub(quad.shifted(2 * self.norm_exp));
+            if var.is_negative() || var.cmp_abs(k_self.shifted(-44)) != std::cmp::Ordering::Greater
+            {
                 ScaledFloat::zero()
             } else {
                 var

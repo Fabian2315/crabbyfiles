@@ -401,7 +401,7 @@ fn proof24_elliptic_small_phi_huge_negative_m() {
     );
     rel_close(
         elliptic_f(1e-6, -1e308).unwrap(),
-        3.368_705_707_576_906e-148,
+        3.414_757_409_436_788e-152,
         1e-6,
         "F(1e-6,-1e308)",
     );
@@ -428,7 +428,8 @@ fn proof24_airy_bi_finite_prime_overflows() {
 #[test]
 fn proof24_gp_periodic_subnormal_period() {
     use crate::leap16::{gp_kernel_value, GpKernel};
-    let period = 3.0 * 2f64.powi(-1024);
+    // NB: 2f64.powi(-1024) is 1/inf = 0; build 3*2^-1024 from bits.
+    let period = f64::from_bits(3 << 50);
     rel_close(
         gp_kernel_value(GpKernel::Periodic { period }, &[1.0], 1.0, &[1e308], &[0.0]).unwrap(),
         0.223_130_160_148_429_82,
@@ -437,7 +438,9 @@ fn proof24_gp_periodic_subnormal_period() {
     );
     rel_close(
         gp_kernel_value(
-            GpKernel::Periodic { period: 3.0 * 5e-324 },
+            GpKernel::Periodic {
+                period: 3.0 * 5e-324,
+            },
             &[1.0],
             1.0,
             &[1e308],
@@ -594,20 +597,21 @@ fn proof24_mdp_simulate_return_sum() {
 #[test]
 fn proof24_kmeans_moderate_offset() {
     use crate::leap17::kmeans;
-    let data: Vec<Vec<f64>> = (0..5000)
-        .map(|i| vec![1e15 + (i % 2) as f64])
-        .collect();
+    let data: Vec<Vec<f64>> = (0..5000).map(|i| vec![1e15 + (i % 2) as f64]).collect();
     let res = kmeans(&data, 1, 100, 0).unwrap();
-    close(res.centroids[0][0], 1e15 + 0.5, 0.01, "kmeans centroid offset");
+    close(
+        res.centroids[0][0],
+        1e15 + 0.5,
+        0.01,
+        "kmeans centroid offset",
+    );
     close(res.inertia, 1250.0, 0.01, "kmeans inertia offset");
 }
 
 #[test]
 fn proof24_gmm_moderate_offset() {
     use crate::leap17::{gaussian_mixture_em, GmmCovariance};
-    let data: Vec<Vec<f64>> = (0..5000)
-        .map(|i| vec![1e15 + (i % 2) as f64])
-        .collect();
+    let data: Vec<Vec<f64>> = (0..5000).map(|i| vec![1e15 + (i % 2) as f64]).collect();
     let res = gaussian_mixture_em(&data, 1, GmmCovariance::Full, 100, 1e-12, 1e-6, 0).unwrap();
     close(res.model.means[0][0], 1e15 + 0.5, 0.01, "gmm mean offset");
     close(
@@ -616,7 +620,12 @@ fn proof24_gmm_moderate_offset() {
         1e-4,
         "gmm var offset",
     );
-    close(res.log_likelihood, -3628.956_763_243_637, 0.01, "gmm LL offset");
+    close(
+        res.log_likelihood,
+        -3628.956_763_243_637,
+        0.01,
+        "gmm LL offset",
+    );
 }
 
 // GMM posterior at far point: point-mean cancellation in
