@@ -25,7 +25,7 @@ MAX_READ_BYTES = 8 * 1024 * 1024
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ATX = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)(.*)$")
 SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-REFERENCE = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*(?:<([^>]+)>|(\S+))")
+REFERENCE = re.compile(r"^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:<([^>]+)>|(\S+))")
 EXPLICIT_ANCHOR = re.compile(
     r'<a\b[^>]*?\b(?:id|name)\s*=\s*["\']([^"\']+)["\']', re.I
 )
