@@ -77,6 +77,14 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Mail fractional-scale screenshots (2026-12-24)
+
+- Captured the demo inbox in Light, Dark and Glass at 125% and 150%
+  on Linux/X11 from `45c79b50`. All six frames have distinct SHA-256
+  hashes. Each shows folder rows overlapping sidebar tools and the
+  rules/outbox summary crossing the bottom controls.
+  [#855](https://github.com/crabbyfiles/crabbyfiles/issues/855)
+
 ## Clock solar-time verification (2026-12-23)
 
 - Added 34 offline NOAA-derived reference cases. All cases meet the

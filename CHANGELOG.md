@@ -7,6 +7,12 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: fractional-scale screenshot QA (#855)
+
+- Add Light, Dark and Glass captures of the demo inbox at 125% and
+  150% X11 display scaling. The captures show sidebar overlaps at
+  the default window height in all three themes.
+
 ### Editor: branching undo regression test (#915)
 - Compare deterministic insert, delete, undo, redo, and branch-switch
   sequences against independent full-text snapshots (three seeds,
