@@ -2290,8 +2290,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     // quantization values), DHT
                                     // whole tables (class 0/1,
                                     // id 0..=3, at most 256
-                                    // symbols (at least one),
-                                    // code counts never
+                                    // symbols (at least one:
+                                    // DC magnitude categories
+                                    // 0..=11, AC run/size pairs
+                                    // with size 0..=10), code
+                                    // counts never
                                     // oversubscribing a canonical
                                     // Huffman code), DRI exactly
                                     // its two-byte interval, DAC
@@ -2363,6 +2366,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                                         || symbols > 256
                                                         || kraft > 0x1_0000
                                                         || rest.len() < 17 + symbols
+                                                        || rest[17..17 + symbols].iter().any(
+                                                            |symbol| {
+                                                                if rest[0] >> 4 == 0 {
+                                                                    *symbol > 11
+                                                                } else {
+                                                                    symbol & 0x0F > 10
+                                                                }
+                                                            },
+                                                        )
                                                     {
                                                         break false;
                                                     }
@@ -3122,7 +3134,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // table is 64 nonzero values, a Huffman
         // table 16 count bytes and that many symbols
         // (at most 12 DC categories, each a category
-        // 0..=11, or 162 AC symbols), the counts
+        // 0..=11, or 162 AC run/size symbols, each
+        // size 0..=10), the counts
         // stating a canonical Huffman code (never
         // oversubscribing it, as the JPEGTables DHT
         // states).
@@ -3159,10 +3172,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         || offset
                             .checked_add(16 + symbols)
                             .is_none_or(|e| e > data.len())
-                        || (*tag == 0x0208
-                            && data[offset + 16..offset + 16 + symbols]
-                                .iter()
-                                .any(|symbol| *symbol > 11))
+                        || data[offset + 16..offset + 16 + symbols]
+                            .iter()
+                            .any(|symbol| {
+                                if *tag == 0x0208 {
+                                    *symbol > 11
+                                } else {
+                                    symbol & 0x0F > 10
+                                }
+                            })
                     {
                         return false;
                     }
@@ -6025,9 +6043,10 @@ fn icc_tag_element_exact(
         // carrying it do: XYZType whole non-negative
         // triples (Y zero only all-zero),
         // signatureType one signature, dateTimeType
-        // a real date/time, the fixed-point array
-        // types whole values, text/desc/mluc their
-        // text forms, dataType its ASCII/binary
+        // a real date/time, the fixed-point and
+        // unsigned-integer array types whole values,
+        // text/desc/mluc their text forms, dataType
+        // its ASCII/binary
         // flag (an ASCII payload printable text),
         // curv/para their curve forms, dict
         // its records, psei its profile IDs with
@@ -6091,6 +6110,13 @@ fn icc_tag_element_exact(
             }
             b"sf32" | b"uf32" => element.len() >= 12 && (element.len() - 8) % 4 == 0,
             b"uf16" => element.len() >= 10 && (element.len() - 8) % 2 == 0,
+            // The unsigned-integer array types state
+            // whole values of their width, at least
+            // one, as the fixed-point arrays do.
+            b"ui08" => element.len() >= 9,
+            b"ui16" => element.len() >= 10 && (element.len() - 8) % 2 == 0,
+            b"ui32" => element.len() >= 12 && (element.len() - 8) % 4 == 0,
+            b"ui64" => element.len() >= 16 && (element.len() - 8) % 8 == 0,
             b"text" => text_exact(element),
             b"desc" => desc_exact(element),
             b"mluc" => mluc_exact(element),
@@ -38368,7 +38394,10 @@ mod proof223b_tests {
             (elem(b"ui08", &[]), "private ui08 no values"),
             (elem(b"ui16", &[]), "private ui16 no values"),
             (elem(b"ui16", &[0]), "private ui16 half value"),
-            (elem(b"ui16", &[0, 1, 2]), "private ui16 trailing half value"),
+            (
+                elem(b"ui16", &[0, 1, 2]),
+                "private ui16 trailing half value",
+            ),
             (elem(b"ui32", &[]), "private ui32 no values"),
             (elem(b"ui32", &[0, 1]), "private ui32 half value"),
             (
