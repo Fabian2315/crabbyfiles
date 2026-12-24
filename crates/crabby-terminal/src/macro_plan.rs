@@ -496,7 +496,7 @@ fn typed_contains_secret(steps: &[MacroStep]) -> bool {
     use crate::keybindings::Key;
     let mut chars: Vec<char> = Vec::new();
     let mut cursor = 0usize;
-    let mut insert = |chars: &mut Vec<char>, cursor: &mut usize, text: &str| {
+    let insert = |chars: &mut Vec<char>, cursor: &mut usize, text: &str| {
         let room = MAX_TEXT_BYTES.saturating_sub(chars.len());
         let addition: Vec<char> = text.chars().take(room).collect();
         let added = addition.len();
