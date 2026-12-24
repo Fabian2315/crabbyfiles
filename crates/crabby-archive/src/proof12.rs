@@ -200,13 +200,15 @@ fn pax_tar12(records: &[(&str, &str)]) -> Vec<u8> {
     ])
 }
 fn ar_member12(name: &[u8], data: &[u8]) -> Vec<u8> {
+    // GNU index/long-name tables claim no mtime or mode.
+    let table = matches!(name, b"/" | b"//" | b"/SYM64/");
     let mut header = format!(
         "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
         String::from_utf8_lossy(name),
-        1_700_000_000u64,
+        if table { 0 } else { 1_700_000_000u64 },
         0,
         0,
-        0o100644,
+        if table { 0 } else { 0o100644 },
         data.len()
     )
     .into_bytes();
@@ -1100,6 +1102,7 @@ fn proof12_probe_disk_number_overflow() {
             strong_encryption: false,
             strong_encryption_unknown: false,
             directory_disagreement: false,
+            security_extras: false,
         }),
         ..Default::default()
     };

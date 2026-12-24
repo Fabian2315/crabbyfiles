@@ -723,6 +723,9 @@ impl ArchiveDoc {
             let size = match &replacement {
                 Some((data, _)) => data.len() as u64,
                 None if entry.is_dir => 0,
+                // Refused kinds carry no bytes over; their
+                // declared sizes are not edit bytes.
+                None if entry.is_refused_kind() => 0,
                 None => entry.size,
             };
             plan.kept += 1;
@@ -843,12 +846,15 @@ impl ArchiveDoc {
                     item.data.len()
                 ));
             }
-            plan.total_unpacked = plan.total_unpacked.saturating_add(item.data.len() as u64);
-            plan.resulting.push((
-                item.archive_name.clone(),
-                item.is_dir,
-                item.data.len() as u64,
-            ));
+            // A folder's dropped data is not edit bytes.
+            let added_size = if item.is_dir {
+                0
+            } else {
+                item.data.len() as u64
+            };
+            plan.total_unpacked = plan.total_unpacked.saturating_add(added_size);
+            plan.resulting
+                .push((item.archive_name.clone(), item.is_dir, added_size));
             shells.push(CreateItem {
                 archive_name: item.archive_name.clone(),
                 data: Vec::new(),

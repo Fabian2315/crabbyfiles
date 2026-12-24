@@ -647,6 +647,7 @@ fn health15() -> crate::analysis::ListingHealth {
         dirs_with_data: Vec::new(),
         aggregate_over_budget: false,
         aggregate_ratio_unknown: false,
+        lists_truncated: false,
     }
 }
 
@@ -847,6 +848,7 @@ fn proof15_probe_forged_zip_inconsistent() {
             strong_encryption: true,
             strong_encryption_unknown: true,
             directory_disagreement: false,
+            security_extras: false,
         }),
         tar: None,
         gzip: None,

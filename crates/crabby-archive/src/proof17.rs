@@ -443,6 +443,7 @@ fn proof17_probe_forged_polyglot_unknown_container_scheme() {
         strong_encryption: false,
         strong_encryption_unknown: false,
         directory_disagreement: false,
+        security_extras: false,
     };
     let tar = TarProbe {
         variant: TarVariant::Ustar,

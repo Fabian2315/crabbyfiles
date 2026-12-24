@@ -149,6 +149,8 @@ mod proof16;
 #[cfg(test)]
 mod proof17;
 #[cfg(test)]
+mod proof18;
+#[cfg(test)]
 mod proof2;
 #[cfg(test)]
 mod proof3;
@@ -627,6 +629,7 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
             break;
         }
         let mut at = pos + 10;
+        let mut extra: &[u8] = &[];
         if flags & 0x04 != 0 {
             let Some(xlen) = data
                 .get(at..at + 2)
@@ -634,19 +637,122 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
             else {
                 break;
             };
+            extra = data.get(at + 2..at + 2 + xlen).unwrap_or(&[]);
             at += 2 + xlen;
         }
         let mut ok = true;
+        let mut stored_name: Option<&[u8]> = None;
+        let mut stored_comment: Option<&[u8]> = None;
         for flag in [0x08u8, 0x10] {
             if flags & flag != 0 {
                 match data[at.min(data.len())..].iter().position(|&b| b == 0) {
-                    Some(n) => at += n + 1,
+                    Some(n) => {
+                        if flag == 0x08 {
+                            stored_name = data.get(at..at + n);
+                        } else {
+                            stored_comment = data.get(at..at + n);
+                        }
+                        at += n + 1;
+                    }
                     None => ok = false,
                 }
             }
         }
         if !ok || at > data.len() {
             break;
+        }
+        // Later members get first-member header judging
+        // (probe parity with the strict audit): a hostile
+        // stored name/comment, duplicate/reserved extra
+        // subfields, or undefined header fields in member
+        // two must not hide behind a clean first member.
+        // Bounded: the warning list itself never floods.
+        if members >= 1 && warnings.len() < 32 {
+            let mut warn = |text: String| {
+                if warnings.len() < 32 {
+                    warnings.push(text);
+                }
+            };
+            let mtime = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+            if mtime > i32::MAX as u32 {
+                warn("later gzip member MTIME is past the signed 32-bit boundary".into());
+            }
+            if !matches!(data[pos + 8], 0 | 2 | 4) {
+                warn("later gzip member has an undefined XFL value".into());
+            }
+            if (19..=254).contains(&data[pos + 9]) {
+                warn("later gzip member has an unassigned OS id".into());
+            }
+            if flags & 0x04 != 0 {
+                if extra.is_empty() {
+                    warn("later gzip member FEXTRA flag set but the extra field is empty".into());
+                }
+                let mut seen: Vec<[u8; 2]> = Vec::new();
+                let mut sub = 0usize;
+                while sub + 4 <= extra.len() {
+                    let id = [extra[sub], extra[sub + 1]];
+                    let len = u16::from_le_bytes([extra[sub + 2], extra[sub + 3]]) as usize;
+                    if sub + 4 + len > extra.len() {
+                        warn("later gzip member extra subfield runs past the extra field".into());
+                        break;
+                    }
+                    if seen.contains(&id) {
+                        warn(format!(
+                            "later gzip member extra field repeats duplicate subfield {:?}",
+                            String::from_utf8_lossy(&id)
+                        ));
+                    }
+                    seen.push(id);
+                    if id[1] == 0 || !id.iter().all(|b| b.is_ascii_graphic()) {
+                        warn(format!(
+                            "later gzip member extra subfield {:?} uses a reserved id",
+                            String::from_utf8_lossy(&id)
+                        ));
+                    }
+                    sub += 4 + len;
+                }
+                if sub != extra.len() && sub + 4 > extra.len() && !extra.is_empty() {
+                    warn("later gzip member extra field ends mid-subfield".into());
+                }
+            }
+            if let Some(name) = stored_name {
+                match std::str::from_utf8(name) {
+                    Ok(name) if name.is_empty() => {
+                        warn("later gzip member stored name is empty".into())
+                    }
+                    Ok(name) => {
+                        if crate::analysis::unsafe_entry_name(name) || name.contains(['/', '\\']) {
+                            warn(format!(
+                                "later gzip member stored name {name:?} is unsafe or carries directory components"
+                            ));
+                        } else if crate::analysis::windows_hostile_name(name) {
+                            warn(format!(
+                                "later gzip member stored name {name:?} is Windows-hostile"
+                            ));
+                        }
+                    }
+                    Err(_) => warn("later gzip member stored name is not valid UTF-8".into()),
+                }
+            }
+            if let Some(comment) = stored_comment {
+                match std::str::from_utf8(comment) {
+                    Ok(comment) if comment.is_empty() => {
+                        warn("later gzip member stored comment is empty".into())
+                    }
+                    Ok(comment) => {
+                        if comment
+                            .chars()
+                            .any(|c| c.is_control() || is_invisible_format(c))
+                        {
+                            warn(
+                                "later gzip member stored comment contains control/format characters"
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(_) => warn("later gzip member stored comment is not valid UTF-8".into()),
+                }
+            }
         }
         if flags & 0x02 != 0 {
             at += 2;
@@ -2027,6 +2133,7 @@ impl PreparedQuery {
             }
             QueryToken::Ext(ext) => {
                 !entry.is_dir
+                    && !entry.is_refused_kind()
                     && entry.file_name().rsplit_once('.').is_some_and(|(stem, e)| {
                         // A hidden file (`.txt`) has no
                         // extension; its whole name is the stem.
@@ -2039,15 +2146,23 @@ impl PreparedQuery {
                 "link" => entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some(),
                 _ => entry.special.is_some(),
             },
-            QueryToken::Size(op, threshold, remainder) => match *op {
-                // Exact fractional thresholds: 1024.9216 is
-                // not 1024 for =, >=, or <.
-                ">" => entry.size > *threshold,
-                ">=" => entry.size > *threshold || (entry.size == *threshold && !remainder),
-                "<" => entry.size < *threshold || (entry.size == *threshold && *remainder),
-                "<=" => entry.size <= *threshold,
-                _ => entry.size == *threshold && !remainder,
-            },
+            QueryToken::Size(op, threshold, remainder) => {
+                // A file filter like type:file/ext:: refused
+                // kinds and folders declaring a size are not
+                // matching files.
+                if entry.is_dir || entry.is_refused_kind() {
+                    return false;
+                }
+                match *op {
+                    // Exact fractional thresholds: 1024.9216 is
+                    // not 1024 for =, >=, or <.
+                    ">" => entry.size > *threshold,
+                    ">=" => entry.size > *threshold || (entry.size == *threshold && !remainder),
+                    "<" => entry.size < *threshold || (entry.size == *threshold && *remainder),
+                    "<=" => entry.size <= *threshold,
+                    _ => entry.size == *threshold && !remainder,
+                }
+            }
         })
     }
 }
@@ -2495,7 +2610,7 @@ impl ArchiveDoc {
         // their sum must never panic/wrap in a listing summary.
         self.entries
             .iter()
-            .filter(|e| !e.is_dir)
+            .filter(|e| !e.is_dir && !e.is_refused_kind())
             .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
     /// Bytes retained for entry reads (empty for RAR volume
@@ -2504,7 +2619,12 @@ impl ArchiveDoc {
         &self.data
     }
     pub fn file_count(&self) -> usize {
-        self.entries.iter().filter(|e| !e.is_dir).count()
+        // Regular files, as listing_summary counts: link
+        // and special entries are not files.
+        self.entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_refused_kind())
+            .count()
     }
     pub fn encrypted_count(&self) -> usize {
         self.entries
@@ -2992,7 +3112,7 @@ impl ArchiveDoc {
             .entries
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
-        if entry.is_link {
+        if entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some() {
             return Err(link_refusal(entry));
         }
         if let Some(kind) = entry.special {
@@ -3317,7 +3437,7 @@ impl ArchiveDoc {
             .entries
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
-        if entry.is_link {
+        if entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some() {
             return Err(link_refusal(entry));
         }
         if let Some(kind) = entry.special {
@@ -3563,6 +3683,15 @@ impl ArchiveDoc {
             // extraction of nothing (and must not create the
             // destination as a side effect).
             return Err(ArchiveError::Invalid("nothing selected to extract"));
+        }
+        if indices.len() > MAX_LISTED_ENTRIES {
+            // A selection cannot name more distinct entries
+            // than a listing can hold; refuse the flood
+            // before per-index work or dest creation, as
+            // convert_plan already refuses it.
+            return Err(ArchiveError::LimitExceeded(format!(
+                "too many indices selected (cap {MAX_LISTED_ENTRIES}); split the extraction"
+            )));
         }
         // A later split volume / multi-disk member cannot extract
         // on its own, however clean its listing looked.
@@ -3985,18 +4114,62 @@ impl ArchiveDoc {
             // The cap counts its tail, never drops it.
             let written: std::collections::HashSet<&Path> =
                 report.written.iter().map(|p| p.as_path()).collect();
+            // ZIP/7z stored modes live in format metadata,
+            // not entry detail: derive them there so a
+            // private ZIP mode does not widen silently.
+            let format_modes: std::collections::HashMap<usize, u32> = match self.format {
+                ArchiveKind::Core(ArchiveFormat::Zip) => list_zip(&self.data)
+                    .map(|listed| {
+                        listed
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| (i, e.external_attrs >> 16))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                ArchiveKind::Core(ArchiveFormat::SevenZip) => {
+                    crabby_core::sevenzip::list_7z(&self.data)
+                        .map(|listed| {
+                            listed
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, e)| e.attrib.map(|a| (i, a >> 16)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+                _ => std::collections::HashMap::new(),
+            };
             let mut suppressed = 0usize;
-            for (_, entry, path, _) in &plan {
+            for (index, entry, path, _) in &plan {
                 if entry.is_dir || !written.contains(path.as_path()) {
                     continue;
                 }
-                if let Some(mode) = entry
-                    .detail
-                    .strip_prefix("mode ")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|oct| u32::from_str_radix(oct, 8).ok())
-                {
-                    if mode & 0o6000 != 0 || mode & 0o111 != 0 || mode & 0o044 != 0o044 {
+                let detail_mode = {
+                    let detail = entry.detail.trim();
+                    let rest = detail
+                        .get(..4)
+                        .filter(|head| head.eq_ignore_ascii_case("mode"))
+                        .map(|_| detail[4..].trim_start_matches([' ', ':', '=']));
+                    rest.and_then(|rest| rest.split_whitespace().next())
+                        .filter(|mode| {
+                            !mode.is_empty() && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                        })
+                        .and_then(|mode| u32::from_str_radix(mode, 8).ok())
+                };
+                // Judge both spellings: a public format mode
+                // must not mask a private detail mode, nor
+                // the reverse.
+                let offending = |mode: u32| {
+                    mode != 0 && (mode & 0o6000 != 0 || mode & 0o111 != 0 || mode & 0o044 != 0o044)
+                };
+                let mode = format_modes
+                    .get(index)
+                    .copied()
+                    .filter(|mode| offending(*mode))
+                    .or_else(|| detail_mode.filter(|mode| offending(*mode)));
+                if let Some(mode) = mode {
+                    {
                         if report.mode_warnings.len() < 64 {
                             report.mode_warnings.push(format!(
                                 "{}: stored mode {mode:04o} not applied (extracted with default permissions)",
@@ -4959,8 +5132,14 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
     // stored verbatim while every checker judged the
     // canonical destination. (Backslash is refused by
     // the preflight: it is a different name, proof3.)
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     let canonical: Vec<CreateItem> = items
         .iter()
+        .filter(|item| {
+            // Duplicate payload-free folders dedupe (the
+            // preflight judges them ready as one folder).
+            !item.is_dir || seen_dirs.insert(crate::analysis::destination_key(&item.archive_name))
+        })
         .map(|item| {
             let key = crate::analysis::destination_key(&item.archive_name);
             let archive_name = if key.is_empty() {
@@ -5392,6 +5571,15 @@ impl ArchiveDoc {
         let mut warnings = Vec::new();
         match self.format {
             ArchiveKind::Deb => {
+                // Unreadable package metadata is dropped
+                // metadata too: name it instead of reading
+                // as "nothing dropped".
+                if crabby_core::deb::deb_info(&self.data).is_err() {
+                    warnings.push(
+                        "DEB package metadata is unreadable and is not carried into the converted archive"
+                            .to_string(),
+                    );
+                }
                 if let Ok(info) = crabby_core::deb::deb_info(&self.data) {
                     warnings.push(format!(
                         "DEB package metadata ({} {} ({}), control archive) is not carried into the converted archive",
@@ -5418,6 +5606,12 @@ impl ArchiveDoc {
                 }
             }
             ArchiveKind::Rpm => {
+                if crabby_core::rpm::rpm_info(&self.data).is_err() {
+                    warnings.push(
+                        "RPM package metadata is unreadable and is not carried into the converted archive"
+                            .to_string(),
+                    );
+                }
                 if let Ok(info) = crabby_core::rpm::rpm_info(&self.data) {
                     warnings.push(format!(
                         "RPM package metadata ({}) is not carried into the converted archive",
@@ -5457,6 +5651,12 @@ impl ArchiveDoc {
                         );
                     }
                 }
+                if list_zip(&self.data).is_err() {
+                    warnings.push(
+                        "ZIP central directory is unreadable; per-entry metadata loss cannot be judged"
+                            .to_string(),
+                    );
+                }
                 if let Ok(listed) = list_zip(&self.data) {
                     // Per-entry warnings describe the
                     // selection carried, not entries left
@@ -5470,6 +5670,23 @@ impl ArchiveDoc {
                         warnings.push(format!(
                             "executable permission bits on {executable} entr{} are not carried into the converted archive",
                             if executable == 1 { "y" } else { "ies" }
+                        ));
+                    }
+                    // Private/setuid stored modes widen to
+                    // the writer default exactly as they do
+                    // on extraction: name the loss.
+                    let private_mode = selected
+                        .iter()
+                        .filter_map(|&i| listed.get(i))
+                        .filter(|e| {
+                            let mode = e.external_attrs >> 16;
+                            !e.is_dir && mode != 0 && (mode & 0o6000 != 0 || mode & 0o044 != 0o044)
+                        })
+                        .count();
+                    if private_mode > 0 {
+                        warnings.push(format!(
+                            "private/setuid stored mode permission bits on {private_mode} entr{} are not carried into the converted archive",
+                            if private_mode == 1 { "y" } else { "ies" }
                         ));
                     }
                 }
@@ -5639,7 +5856,9 @@ impl ArchiveDoc {
             plan.indices.push(index);
             if entry.is_dir {
                 plan.directories += 1;
-            } else {
+            } else if !entry.is_refused_kind() {
+                // Refused kinds carry no bytes over; their
+                // declared sizes are not convert bytes.
                 plan.files += 1;
                 plan.total_unpacked = plan.total_unpacked.saturating_add(entry.size);
             }
@@ -5701,7 +5920,7 @@ impl ArchiveDoc {
                 }
                 Encryption::No => {}
             }
-            if budget_problem.is_none() {
+            if budget_problem.is_none() && !entry.is_refused_kind() {
                 if let Err(e) =
                     budget.check_entry(if entry.is_dir { 0 } else { entry.size }, entry.packed_size)
                 {
@@ -5969,7 +6188,9 @@ impl ArchivePrefs {
         }
         let key = normalized_path_key(path);
         self.recent.retain(|p| normalized_path_key(p) != key);
-        self.recent.insert(0, path.to_path_buf());
+        // Store the normalized spelling the dedupe judged,
+        // not parent/duplicate-separator noise.
+        self.recent.insert(0, key);
         self.recent.truncate(MAX_RECENT_ARCHIVES);
     }
 }
@@ -6129,7 +6350,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                     // silently dropping the tail on next save.
                     return failed();
                 }
-                prefs.recent.push(PathBuf::from(path));
+                prefs.recent.push(normalized_path_key(Path::new(path)));
             }
             _ => {
                 // Duplicate unknown keys are as ambiguous
@@ -6189,10 +6410,16 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         }
         // Non-UTF-8 paths are skipped, never lossy-mangled
         // into a different recent on reload.
-        let Some(text) = path.to_str() else {
+        let Some(_text) = path.to_str() else {
             continue;
         };
-        let text = std::borrow::Cow::Borrowed(text);
+        // Emit the normalized spelling, never parent or
+        // duplicate-separator noise a forged struct holds.
+        let normalized = normalized_path_key(path);
+        let Some(normalized_text) = normalized.to_str() else {
+            continue;
+        };
+        let text = std::borrow::Cow::Borrowed(normalized_text);
         // A path the strict parser would reject, trim, or
         // call a duplicate must not be written: it would
         // poison the next load (fields are public, so the
@@ -6217,7 +6444,10 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
     // they are single-line key=value with an unknown key, so they
     // can never masquerade as a known setting on re-load.
     let mut written_unknown_keys: Vec<String> = Vec::new();
-    for line in prefs.unknown_lines.iter().take(MAX_PRESERVED_PREF_LINES) {
+    for line in prefs.unknown_lines.iter() {
+        if written_unknown_keys.len() >= MAX_PRESERVED_PREF_LINES {
+            break;
+        }
         // Fields are public, so re-validate at serialize time:
         // an unknown line must never masquerade as a known
         // setting or carry control bytes into the file.
@@ -6426,9 +6656,9 @@ pub struct DropQueue {
     pub items: Vec<QueueItem>,
 }
 
-/// Whether canonical path `c` is an ancestor/descendant
-/// of a Ready canonical path (equal paths are the same
-/// item under another spelling, judged by name fold).
+/// Whether canonical path `c` is a Ready canonical path
+/// or an ancestor/descendant of one: the same source
+/// under another archive name is still one source.
 fn canonical_overlaps(ready: &std::collections::BTreeSet<PathBuf>, c: &Path) -> bool {
     if c.ancestors()
         .skip(1)
@@ -6438,10 +6668,11 @@ fn canonical_overlaps(ready: &std::collections::BTreeSet<PathBuf>, c: &Path) -> 
     }
     // First Ready path at or after `c` in sorted order is
     // the only possible descendant candidate.
-    ready
-        .range(c.to_path_buf()..)
-        .next()
-        .is_some_and(|r| r != c && r.starts_with(c))
+    ready.contains(c)
+        || ready
+            .range(c.to_path_buf()..)
+            .next()
+            .is_some_and(|r| r != c && r.starts_with(c))
 }
 
 /// Whether one queue item still describes a ready item
@@ -6487,7 +6718,12 @@ impl DropQueue {
                 if item.state != QueueState::Ready || !queue_item_judged_ready(item) {
                     return false;
                 }
-                if !seen.insert(crate::analysis::destination_fold(&item.archive_name)) {
+                // Judge overlap before consuming the name
+                // fold: an overlap-blocked item must not
+                // poison the fold for a later disjoint
+                // item with the same leaf name.
+                let fold = crate::analysis::destination_fold(&item.archive_name);
+                if seen.contains(&fold) {
                     return false;
                 }
                 match fs::canonicalize(&item.path) {
@@ -6495,6 +6731,7 @@ impl DropQueue {
                         if canonical_overlaps(&canonicals, &c) {
                             return false;
                         }
+                        seen.insert(fold);
                         canonicals.insert(c);
                         true
                     }
